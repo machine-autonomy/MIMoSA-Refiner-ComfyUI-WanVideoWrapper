@@ -8,17 +8,22 @@ from tqdm import tqdm
 from ..wanvideo.modules.model import rope_params
 from ..wanvideo.schedulers.fm_solvers_unipc import FlowUniPCMultistepScheduler
 from diffusers.schedulers import FlowMatchEulerDiscreteScheduler
-from ..fp8_optimization import convert_linear_with_lora_and_scale, remove_lora_from_module
+from ..custom_linear import remove_lora_from_module, set_lora_params
 from ..wanvideo.schedulers.scheduling_flow_match_lcm import FlowMatchLCMScheduler
-from ..gguf.gguf import set_lora_params
+from ..gguf.gguf import set_lora_params_gguf
 from einops import rearrange
 
 from ..enhance_a_video.globals import disable_enhance
 
 import comfy.model_management as mm
-from comfy.utils import load_torch_file, ProgressBar, common_upscale
-from comfy.clip_vision import clip_preprocess, ClipVisionModel
+from comfy.utils import ProgressBar
 from comfy.cli_args import args, LatentPreviewMethod
+from ..nodes_model_loading import load_weights
+from ..nodes_sampler import offload_transformer, init_blockswap
+from ..custom_linear import remove_lora_from_module, set_lora_params, _replace_linear
+
+device = mm.get_torch_device()
+offload_device = mm.unet_offload_device()
 
 script_directory = os.path.dirname(os.path.abspath(__file__))
 
@@ -142,27 +147,54 @@ class WanVideoDiffusionForcingSampler:
         patcher = model
         model = model.model
         transformer = model.diffusion_model
-        dtype = model["dtype"]
-        device = mm.get_torch_device()
-        offload_device = mm.unet_offload_device()
 
-        gguf = model["gguf"]
+        dtype = model["base_dtype"]
+        weight_dtype = model["weight_dtype"]
+        fp8_matmul = model["fp8_matmul"]
+        gguf_reader = model["gguf_reader"]
+        control_lora = model["control_lora"]
+
         transformer_options = patcher.model_options.get("transformer_options", None)
+        merge_loras = transformer_options["merge_loras"]
 
-        if len(patcher.patches) != 0 and transformer_options.get("linear_with_lora", False) is True:
+        block_swap_args = transformer_options.get("block_swap_args", None)
+        if block_swap_args is not None:
+            transformer.use_non_blocking = block_swap_args.get("use_non_blocking", False)
+            transformer.blocks_to_swap = block_swap_args.get("blocks_to_swap", 0)
+            transformer.vace_blocks_to_swap = block_swap_args.get("vace_blocks_to_swap", 0)
+            transformer.prefetch_blocks = block_swap_args.get("prefetch_blocks", 0)
+            transformer.block_swap_debug = block_swap_args.get("block_swap_debug", False)
+            transformer.offload_img_emb = block_swap_args.get("offload_img_emb", False)
+            transformer.offload_txt_emb = block_swap_args.get("offload_txt_emb", False)
+
+        is_5b = transformer.out_dim == 48
+        vae_upscale_factor = 16 if is_5b else 8
+
+        # Load weights
+        if not transformer.patched_linear and patcher.model["sd"] is not None and len(patcher.patches) != 0:
+            transformer = _replace_linear(transformer, dtype, patcher.model["sd"], compile_args=model["compile_args"])
+            transformer.patched_linear = True
+        if patcher.model["sd"] is not None and gguf_reader is None:
+            load_weights(patcher.model.diffusion_model, patcher.model["sd"], weight_dtype, base_dtype=dtype, transformer_load_device=device, block_swap_args=block_swap_args)
+
+        if gguf_reader is not None: #handle GGUF
+            load_weights(transformer, patcher.model["sd"], base_dtype=dtype, transformer_load_device=device, patcher=patcher, gguf=True, reader=gguf_reader, block_swap_args=block_swap_args)
+            set_lora_params_gguf(transformer, patcher.patches)
+            transformer.patched_linear = True
+        elif len(patcher.patches) != 0: #handle patched linear layers (unmerged loras, fp8 scaled)
             log.info(f"Using {len(patcher.patches)} LoRA weight patches for WanVideo model")
-            if not gguf:
-                convert_linear_with_lora_and_scale(transformer, patches=patcher.patches)
-            else:
-                set_lora_params(transformer, patcher.patches)
+            if not merge_loras and fp8_matmul:
+                raise NotImplementedError("FP8 matmul with unmerged LoRAs is not supported")
+            set_lora_params(transformer, patcher.patches)
         else:
-            log.info("Unloading all LoRAs")
-            remove_lora_from_module(transformer)
+            remove_lora_from_module(transformer) #clear possible unmerged lora weights
+
+        transformer.lora_scheduling_enabled = transformer_options.get("lora_scheduling_enabled", False)
 
         #torch.compile
         if model["auto_cpu_offload"] is False:
             transformer = compile_model(transformer, model["compile_args"])
-        
+
         steps = int(steps/denoise_strength)
 
         timesteps = None
@@ -360,35 +392,8 @@ class WanVideoDiffusionForcingSampler:
             from ..latent_preview import prepare_callback #custom for tiny VAE previews
         callback = prepare_callback(patcher, steps)
 
-        #blockswap init        
-        if transformer_options is not None:
-            block_swap_args = transformer_options.get("block_swap_args", None)
-
-        if block_swap_args is not None:
-            transformer.use_non_blocking = block_swap_args.get("use_non_blocking", True)
-            for name, param in transformer.named_parameters():
-                if "block" not in name:
-                    param.data = param.data.to(device)
-                elif block_swap_args["offload_txt_emb"] and "txt_emb" in name:
-                    param.data = param.data.to(offload_device, non_blocking=transformer.use_non_blocking)
-                elif block_swap_args["offload_img_emb"] and "img_emb" in name:
-                    param.data = param.data.to(offload_device, non_blocking=transformer.use_non_blocking)
-
-            transformer.block_swap(
-                block_swap_args["blocks_to_swap"] - 1 ,
-                block_swap_args["offload_txt_emb"],
-                block_swap_args["offload_img_emb"],
-                vace_blocks_to_swap = block_swap_args.get("vace_blocks_to_swap", None),
-            )
-
-        elif model["auto_cpu_offload"]:
-            for module in transformer.modules():
-                if hasattr(module, "offload"):
-                    module.offload()
-                if hasattr(module, "onload"):
-                    module.onload()
-        elif model["manual_offloading"]:
-            transformer.to(device)
+        #blockswap init
+        init_blockswap(transformer, block_swap_args, model)
 
         # Initialize Cache if enabled
         transformer.enable_teacache = transformer.enable_magcache = False
@@ -481,7 +486,7 @@ class WanVideoDiffusionForcingSampler:
 
                 
                 #cond
-                noise_pred_cond, teacache_state_cond = transformer(
+                noise_pred_cond, _, teacache_state_cond = transformer(
                     [z], context=positive_embeds, y=[image_cond_input] if image_cond_input is not None else None,
                     clip_fea=clip_fea, is_uncond=False, current_step_percentage=current_step_percentage,
                     pred_id=teacache_state[0] if teacache_state else None,
@@ -498,7 +503,7 @@ class WanVideoDiffusionForcingSampler:
                         )
                     return noise_pred_cond, [teacache_state_cond]
                 #uncond
-                noise_pred_uncond, teacache_state_uncond = transformer(
+                noise_pred_uncond, _, teacache_state_uncond = transformer(
                     [z], context=negative_embeds, clip_fea=clip_fea_neg if clip_fea_neg is not None else clip_fea,
                     y=[image_cond_input] if image_cond_input is not None else None, 
                     is_uncond=True, current_step_percentage=current_step_percentage,
@@ -604,10 +609,8 @@ class WanVideoDiffusionForcingSampler:
             transformer.teacache_state.clear_all()
 
         if force_offload:
-            if model["manual_offloading"]:
-                transformer.to(offload_device)
-                mm.soft_empty_cache()
-                gc.collect()
+            if not model["auto_cpu_offload"]:
+                offload_transformer(transformer)
 
         try:
             print_memory(device)

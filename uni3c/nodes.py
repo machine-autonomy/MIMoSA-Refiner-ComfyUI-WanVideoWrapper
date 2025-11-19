@@ -21,7 +21,7 @@ class WanVideoUni3C_ControlnetLoader:
                 "model": (folder_paths.get_filename_list("controlnet"), {"tooltip": "These models are loaded from the 'ComfyUI/models/controlnet' -folder",}),
 
             "base_precision": (["fp32", "bf16", "fp16"], {"default": "fp16"}),
-            "quantization": (['disabled', 'fp8_e4m3fn', 'fp8_e4m3fn_fast', 'fp8_e5m2', 'fp8_e4m3fn_fast_no_ffn'], {"default": 'disabled', "tooltip": "optional quantization method"}),
+            "quantization": (['disabled', 'fp8_e4m3fn', 'fp8_e5m2'], {"default": 'disabled', "tooltip": "optional quantization method"}),
             "load_device": (["main_device", "offload_device"], {"default": "main_device", "tooltip": "Initial device to load the model to, NOT recommended with the larger models unless you have 48GB+ VRAM"}),
             "attention_mode": ([
                     "sdpa",
@@ -112,12 +112,13 @@ class WanVideoUni3C_ControlnetLoader:
         del sd
 
         if compile_args is not None:
-            torch._dynamo.config.cache_size_limit = compile_args["dynamo_cache_size_limit"]
-            try:
-                if hasattr(torch, '_dynamo') and hasattr(torch._dynamo, 'config'):
+            if hasattr(torch, '_dynamo') and hasattr(torch._dynamo, 'config'):
+                torch._dynamo.config.cache_size_limit = compile_args["dynamo_cache_size_limit"]
+                torch._dynamo.config.force_parameter_static_shapes = compile_args["force_parameter_static_shapes"]
+                try:
                     torch._dynamo.config.recompile_limit = compile_args["dynamo_recompile_limit"]
-            except Exception as e:
-                log.warning(f"Could not set recompile_limit: {e}")
+                except Exception as e:
+                    log.warning(f"Could not set recompile_limit: {e}")
             if compile_args["compile_transformer_blocks_only"]:
                 for i, block in enumerate(controlnet.controlnet_blocks):
                     controlnet.controlnet_blocks[i] = torch.compile(block, fullgraph=compile_args["fullgraph"], dynamic=compile_args["dynamic"], backend=compile_args["backend"], mode=compile_args["mode"])
@@ -138,12 +139,12 @@ class WanVideoUni3C_embeds:
     def INPUT_TYPES(s):
         return {"required": {
             "controlnet": ("WANVIDEOCONTROLNET",),
-            "render_latent": ("LATENT",),
             "strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 10.0, "step": 0.001}),
             "start_percent": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01, "tooltip": "Start percent of the steps to apply the controlnet"}),
             "end_percent": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01, "tooltip": "End percent of the steps to apply the controlnet"}),
             },
             "optional": {
+                "render_latent": ("LATENT",),
                 "render_mask": ("MASK", {"tooltip": "NOT IMPLEMENTED!"}),
             },
         }
@@ -153,16 +154,16 @@ class WanVideoUni3C_embeds:
     FUNCTION = "process"
     CATEGORY = "WanVideoWrapper"
 
-    def process(self, controlnet, render_latent, strength, start_percent, end_percent, render_mask=None):
+    def process(self, controlnet, strength, start_percent, end_percent, render_latent=None, render_mask=None):
 
         device = mm.get_torch_device()
 
-        latent_mask = None
-
-        latents = render_latent["samples"]
-        nframe = latents.shape[2] * 4
-        height = latents.shape[3] * 8
-        width = latents.shape[4] * 8
+        latent_mask = latents = None
+        if render_latent is not None:
+            latents = render_latent["samples"]
+            # nframe = latents.shape[2] * 4
+            # height = latents.shape[3] * 8
+            # width = latents.shape[4] * 8
         
         if render_mask is not None:
             raise NotImplementedError("render_mask is not implemented at this time")
@@ -224,7 +225,7 @@ class WanVideoUni3C_embeds:
             "controlnet_weight": strength,
             "start": start_percent,
             "end": end_percent,
-            "render_latent": latents.to(device),
+            "render_latent": latents,
             "render_mask": latent_mask,
             "camera_embedding": None
         }

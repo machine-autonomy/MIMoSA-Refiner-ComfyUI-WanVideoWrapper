@@ -5,9 +5,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from tqdm import tqdm
 from comfy.utils import ProgressBar
+import comfy.ops
+ops = comfy.ops.disable_weight_init
 
 CACHE_T = 2
-
 
 def check_is_instance(model, module_class):
     if isinstance(model, module_class):
@@ -17,21 +18,7 @@ def check_is_instance(model, module_class):
     return False
 
 
-def block_causal_mask(x, block_size):
-    # params
-    b, n, s, _, device = *x.size(), x.device
-    assert s % block_size == 0
-    num_blocks = s // block_size
-
-    # build mask
-    mask = torch.zeros(b, n, s, s, dtype=torch.bool, device=device)
-    for i in range(num_blocks):
-        mask[:, :,
-             i * block_size:(i + 1) * block_size, :(i + 1) * block_size] = 1
-    return mask
-
-
-class CausalConv3d(nn.Conv3d):
+class CausalConv3d(ops.Conv3d):
     """
     Causal 3d convolusion.
     """
@@ -329,12 +316,7 @@ class AttentionBlock(nn.Module):
             0, 1, 3, 2).contiguous().chunk(3, dim=-1)
 
         # apply attention
-        x = F.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            #attn_mask=block_causal_mask(q, block_size=h * w)
-        )
+        x = F.scaled_dot_product_attention(q, k, v)
         x = x.squeeze(1).permute(0, 2, 1).reshape(b * t, c, h, w)
 
         # output
@@ -524,7 +506,8 @@ class Encoder3d(nn.Module):
                  num_res_blocks=2,
                  attn_scales=[],
                  temperal_downsample=[True, True, False],
-                 dropout=0.0):
+                 dropout=0.0,
+                 pruning_rate=0.0):
         super().__init__()
         self.dim = dim
         self.z_dim = z_dim
@@ -535,6 +518,7 @@ class Encoder3d(nn.Module):
 
         # dimensions
         dims = [dim * u for u in [1] + dim_mult]
+        dims = [int(d * (1 - pruning_rate)) for d in dims]
         scale = 1.0
 
         # init block
@@ -627,7 +611,8 @@ class Encoder3d_38(nn.Module):
                  num_res_blocks=2,
                  attn_scales=[],
                  temperal_downsample=[False, True, True],
-                 dropout=0.0):
+                 dropout=0.0,
+                 pruning_rate=0.0):
         super().__init__()
         self.dim = dim
         self.z_dim = z_dim
@@ -638,6 +623,7 @@ class Encoder3d_38(nn.Module):
 
         # dimensions
         dims = [dim * u for u in [1] + dim_mult]
+        dims = [int(d * (1 - pruning_rate)) for d in dims]
         scale = 1.0
 
         # init block
@@ -743,7 +729,8 @@ class Decoder3d(nn.Module):
                  num_res_blocks=2,
                  attn_scales=[],
                  temperal_upsample=[False, True, True],
-                 dropout=0.0):
+                 dropout=0.0,
+                 pruning_rate=0.0):
         super().__init__()
         self.dim = dim
         self.z_dim = z_dim
@@ -754,6 +741,7 @@ class Decoder3d(nn.Module):
 
         # dimensions
         dims = [dim * u for u in [dim_mult[-1]] + dim_mult[::-1]]
+        dims = [int(d * (1 - pruning_rate)) for d in dims]
         scale = 1.0 / 2**(len(dim_mult) - 2)
 
         # init block
@@ -849,7 +837,8 @@ class Decoder3d_38(nn.Module):
                  num_res_blocks=2,
                  attn_scales=[],
                  temperal_upsample=[False, True, True],
-                 dropout=0.0):
+                 dropout=0.0,
+                 pruning_rate=0.0):
         super().__init__()
         self.dim = dim
         self.z_dim = z_dim
@@ -860,7 +849,8 @@ class Decoder3d_38(nn.Module):
 
         # dimensions
         dims = [dim * u for u in [dim_mult[-1]] + dim_mult[::-1]]
-        scale = 1.0 / 2 ** (len(dim_mult) - 2)
+        dims = [int(d * (1 - pruning_rate)) for d in dims]
+
         # init block
         self.conv1 = CausalConv3d(z_dim, dims[0], 3, padding=1)
 
@@ -958,7 +948,10 @@ class VideoVAE_(nn.Module):
                  num_res_blocks=2,
                  attn_scales=[],
                  temperal_downsample=[False, True, True],
-                 dropout=0.0,):
+                 dropout=0.0,
+                 mean=None,
+                 inv_std=None,
+                 pruning_rate=0.0):
         super().__init__()
         self.dim = dim
         self.z_dim = z_dim
@@ -967,14 +960,16 @@ class VideoVAE_(nn.Module):
         self.attn_scales = attn_scales
         self.temperal_downsample = temperal_downsample
         self.temperal_upsample = temperal_downsample[::-1]
+        self.mean = mean
+        self.inv_std = inv_std
 
         # modules
         self.encoder = Encoder3d(dim, z_dim * 2, dim_mult, num_res_blocks,
-                                 attn_scales, self.temperal_downsample, dropout)
+                                 attn_scales, self.temperal_downsample, dropout, pruning_rate)
         self.conv1 = CausalConv3d(z_dim * 2, z_dim * 2, 1)
         self.conv2 = CausalConv3d(z_dim, z_dim, 1)
         self.decoder = Decoder3d(dim, z_dim, dim_mult, num_res_blocks,
-                                 attn_scales, self.temperal_upsample, dropout)
+                                 attn_scales, self.temperal_upsample, dropout, pruning_rate)
 
     def forward(self, x):
         mu, log_var = self.encode(x)
@@ -984,11 +979,12 @@ class VideoVAE_(nn.Module):
 
 
     #modification originally by @raindrop313 https://github.com/raindrop313/ComfyUI-WanVideoStartEndFrames
-    def encode_2(self, x, scale):
-        self.clear_cache()
-        ## cache
+    def encode_2(self, x, pbar=True, sample=False):
         t = x.shape[2]
         iter_ = 2 + (t - 2) // 4
+
+        if pbar:
+            pbar = ProgressBar(iter_)
 
         for i in range(iter_):
             self._enc_conv_idx = [0]
@@ -1006,24 +1002,22 @@ class VideoVAE_(nn.Module):
                                     feat_cache=self._enc_feat_map,
                                     feat_idx=self._enc_conv_idx)
                 out = torch.cat([out, out_], 2)
+        self.clear_cache()
         out_head = out[:, :, :iter_ - 1, :, :]
         out_tail = out[:, :, -1, :, :].unsqueeze(2)
-        mu, log_var = torch.cat([self.conv1(out_head), self.conv1(out_tail)], dim=2).chunk(2, dim=1)
-        if isinstance(scale[0], torch.Tensor):
-            scale = [s.to(dtype=mu.dtype, device=mu.device) for s in scale]
-            mu = (mu - scale[0].view(1, self.z_dim, 1, 1, 1)) * scale[1].view(
-                1, self.z_dim, 1, 1, 1)
-        else:
-            scale = scale.to(dtype=mu.dtype, device=mu.device)
-            mu = (mu - scale[0]) * scale[1]
+        mu = torch.cat([self.conv1(out_head), self.conv1(out_tail)], dim=2).chunk(2, dim=1)[0]
+        mu = (mu - self.mean.to(mu)) * self.inv_std.to(mu)
+        if pbar:
+            pbar.update_absolute(0)
+
         return mu
 
 
-    def encode(self, x, scale):
-        self.clear_cache()
-        ## cache
+    def encode(self, x, pbar=True, sample=False):
         t = x.shape[2]
         iter_ = 1 + (t - 1) // 4
+        if pbar:
+            pbar = ProgressBar(iter_)
 
         for i in range(iter_):
             self._enc_conv_idx = [0]
@@ -1036,28 +1030,27 @@ class VideoVAE_(nn.Module):
                                     feat_cache=self._enc_feat_map,
                                     feat_idx=self._enc_conv_idx)
                 out = torch.cat([out, out_], 2)
+            if pbar:
+                pbar.update(1)
+        self.clear_cache()
         mu, log_var = self.conv1(out).chunk(2, dim=1)
-        if isinstance(scale[0], torch.Tensor):
-            scale = [s.to(dtype=mu.dtype, device=mu.device) for s in scale]
-            mu = (mu - scale[0].view(1, self.z_dim, 1, 1, 1)) * scale[1].view(
-                1, self.z_dim, 1, 1, 1)
-        else:
-            scale = scale.to(dtype=mu.dtype, device=mu.device)
-            mu = (mu - scale[0]) * scale[1]
+        mu = (mu - self.mean.to(mu)) * self.inv_std.to(mu)
+        if pbar:
+            pbar.update_absolute(0)
+
+        if sample:
+            std = torch.exp(0.5 * log_var.clamp(-30.0, 20.0))
+            eps = torch.randn_like(std)
+            return mu + std * eps
         return mu
 
 
     #modification originally by @raindrop313 https://github.com/raindrop313/ComfyUI-WanVideoStartEndFrames
-    def decode_2(self, z, scale):
-        self.clear_cache()
+    def decode_2(self, z):
         # z: [b,c,t,h,w]
-        if isinstance(scale[0], torch.Tensor):
-            scale = [s.to(dtype=z.dtype, device=z.device) for s in scale]
-            z = z / scale[1].view(1, self.z_dim, 1, 1, 1) + scale[0].view(
-                1, self.z_dim, 1, 1, 1)
-        else:
-            scale = scale.to(dtype=z.dtype, device=z.device)
-            z = z / scale[1] + scale[0]
+        
+        z = z / self.inv_std.to(z) + self.mean.to(z)
+      
         iter_ = z.shape[2]
         z_head=z[:,:,:-1,:,:]
         z_tail=z[:,:,-1,:,:].unsqueeze(2)
@@ -1078,22 +1071,17 @@ class VideoVAE_(nn.Module):
                                     feat_cache=self._feat_map,
                                     feat_idx=self._conv_idx)
                 out = torch.cat([out, out_], 2) # may add tensor offload
+        self.clear_cache()
         return out
 
 
 
-    def decode(self, z, scale):
-        self.clear_cache()
+    def decode(self, z, pbar=True):
         # z: [b,c,t,h,w]
-        pbar = ProgressBar(z.shape[2])
-        if isinstance(scale[0], torch.Tensor):
-            scale = [s.to(dtype=z.dtype, device=z.device) for s in scale]
-            z = z / scale[1].view(1, self.z_dim, 1, 1, 1) + scale[0].view(
-                1, self.z_dim, 1, 1, 1)
-        else:
-            scale = scale.to(dtype=z.dtype, device=z.device)
-            z = z / scale[1] + scale[0]
+        z = z / self.inv_std.to(z) + self.mean.to(z)
         iter_ = z.shape[2]
+        if pbar:
+            pbar = ProgressBar(iter_)
         x = self.conv2(z)
         for i in range(iter_):
             self._conv_idx = [0]
@@ -1106,7 +1094,12 @@ class VideoVAE_(nn.Module):
                                     feat_cache=self._feat_map,
                                     feat_idx=self._conv_idx)
                 out = torch.cat([out, out_], 2) # may add tensor offload
-            pbar.update(1)
+
+            if pbar:
+                pbar.update(1)
+        if pbar:
+            pbar.update_absolute(0)
+        self.clear_cache()
         return out
 
     def reparameterize(self, mu, log_var):
@@ -1133,7 +1126,7 @@ class VideoVAE_(nn.Module):
 
 class WanVideoVAE(nn.Module):
 
-    def __init__(self, z_dim=16, dtype=torch.float32):
+    def __init__(self, z_dim=16, dtype=torch.float32, pruning_rate=0.0):
         super().__init__()
 
         self.dtype = dtype
@@ -1146,13 +1139,12 @@ class WanVideoVAE(nn.Module):
             2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743,
             3.2687, 2.1526, 2.8652, 1.5579, 1.6382, 1.1253, 2.8251, 1.9160
         ]
-        self.mean = torch.tensor(mean)
-        self.std = torch.tensor(std)
-        self.scale = [self.mean, 1.0 / self.std]
+        self.mean = torch.tensor(mean).view(1, z_dim, 1, 1, 1)
+        self.inv_std = (1.0 / torch.tensor(std)).view(1, z_dim, 1, 1, 1)
         self.z_dim = z_dim
 
         # init model
-        self.model = VideoVAE_(z_dim=z_dim).eval().requires_grad_(False)
+        self.model = VideoVAE_(z_dim=z_dim, mean=self.mean, inv_std=self.inv_std, pruning_rate=pruning_rate).eval().requires_grad_(False)
         self.upsampling_factor = 8
 
 
@@ -1178,7 +1170,7 @@ class WanVideoVAE(nn.Module):
         return mask
 
 
-    def tiled_decode(self, hidden_states, device, tile_size, tile_stride):
+    def tiled_decode(self, hidden_states, device, tile_size, tile_stride, pbar=True):
         _, _, T, H, W = hidden_states.shape
         size_h, size_w = tile_size
         stride_h, stride_w = tile_stride
@@ -1198,11 +1190,11 @@ class WanVideoVAE(nn.Module):
         out_T = T * 4 - 3
         weight = torch.zeros((1, 1, out_T, H * self.upsampling_factor, W * self.upsampling_factor), dtype=hidden_states.dtype, device=data_device)
         values = torch.zeros((1, 3, out_T, H * self.upsampling_factor, W * self.upsampling_factor), dtype=hidden_states.dtype, device=data_device)
-
-        pbar = ProgressBar(len(tasks))
+        if pbar:
+            pbar = ProgressBar(len(tasks))
         for h, h_, w, w_ in tqdm(tasks, desc="VAE decoding"):
             hidden_states_batch = hidden_states[:, :, :, h:h_, w:w_].to(computation_device)
-            hidden_states_batch = self.model.decode(hidden_states_batch, self.scale).to(data_device)
+            hidden_states_batch = self.model.decode(hidden_states_batch).to(data_device)
 
             mask = self.build_mask(
                 hidden_states_batch,
@@ -1226,13 +1218,14 @@ class WanVideoVAE(nn.Module):
                 target_h: target_h + hidden_states_batch.shape[3],
                 target_w: target_w + hidden_states_batch.shape[4],
             ] += mask
-            pbar.update(1)
+            if pbar:
+                pbar.update(1)
         values = values / weight
         values = values.float().clamp_(-1, 1)
         return values
 
 
-    def tiled_encode(self, video, device, tile_size, tile_stride, end_=False):
+    def tiled_encode(self, video, device, tile_size, tile_stride, end_=False, pbar=True):
         _, _, T, H, W = video.shape
         
         if tile_size is None and tile_stride is None:
@@ -1259,14 +1252,14 @@ class WanVideoVAE(nn.Module):
             out_T += 1
         weight = torch.zeros((1, 1, out_T, H // self.upsampling_factor, W // self.upsampling_factor), dtype=video.dtype, device=data_device)
         values = torch.zeros((1, self.z_dim, out_T, H // self.upsampling_factor, W // self.upsampling_factor), dtype=video.dtype, device=data_device)
-
-        pbar = ProgressBar(len(tasks))
+        if pbar:
+            pbar = ProgressBar(len(tasks))
         for h, h_, w, w_ in tqdm(tasks, desc="VAE encoding"):
             hidden_states_batch = video[:, :, :, h:h_, w:w_].to(computation_device)
             if end_:
-                hidden_states_batch = self.model.encode_2(hidden_states_batch, self.scale).to(data_device)
+                hidden_states_batch = self.model.encode_2(hidden_states_batch).to(data_device)
             else:
-                hidden_states_batch = self.model.encode(hidden_states_batch, self.scale).to(data_device)
+                hidden_states_batch = self.model.encode(hidden_states_batch).to(data_device)
 
             mask = self.build_mask(
                 hidden_states_batch,
@@ -1290,87 +1283,70 @@ class WanVideoVAE(nn.Module):
                 target_h: target_h + hidden_states_batch.shape[3],
                 target_w: target_w + hidden_states_batch.shape[4],
             ] += mask
-            pbar.update(1)
+            if pbar:
+                pbar.update(1)
         values = values / weight
         values = values.float()
         return values
 
 
-    def single_encode(self, video, device):
+    def single_encode(self, video, device, pbar=True, sample=False):
         video = video.to(device)
-        x = self.model.encode(video, self.scale)
+        x = self.model.encode(video, pbar=pbar, sample=sample)
         return x.float()
 
-
-    def single_decode(self, hidden_state, device):
+    def single_decode(self, hidden_state, device, pbar=True):
         hidden_state = hidden_state.to(device)
-        video = self.model.decode(hidden_state, self.scale)
-        return video.float().clamp_(-1, 1)
+        video = self.model.decode(hidden_state, pbar=pbar)
+        return video
 
-    def double_encode(self, video, device):
+    def double_encode(self, video, device, pbar=True, sample=False):
         print('double_encode')
         video = video.to(device)
-        x = self.model.encode_2(video, self.scale)
+        x = self.model.encode_2(video, pbar=pbar, sample=sample)
         return x.float()
 
     def double_decode(self, hidden_state, device):
         print('double_decode')
         hidden_state = hidden_state.to(device)
-        video = self.model.decode_2(hidden_state, self.scale)
-        return video.float().clamp_(-1, 1)
+        video = self.model.decode_2(hidden_state)
+        return video
 
-    def encode(self, videos, device, tiled=False,end_=False, tile_size=None, tile_stride=None):
+    def encode(self, videos, device, tiled=False,end_=False, tile_size=None, tile_stride=None, pbar=True, sample=False):
+        self.model.clear_cache()
         videos = [video.to("cpu") for video in videos]
         hidden_states = []
         for video in videos:
             video = video.unsqueeze(0)
             if tiled:
-                hidden_state = self.tiled_encode(video, device, tile_size, tile_stride, end_=end_)
+                hidden_state = self.tiled_encode(video, device, tile_size, tile_stride, end_=end_, pbar=pbar)
             else:
                 if end_:
-                    hidden_state = self.double_encode(video, device)
+                    hidden_state = self.double_encode(video, device, pbar=pbar, sample=sample)
                 else:
-                    hidden_state = self.single_encode(video, device)
+                    hidden_state = self.single_encode(video, device, pbar=pbar, sample=sample)
             hidden_state = hidden_state.squeeze(0)
             hidden_states.append(hidden_state)
         hidden_states = torch.stack(hidden_states)
         return hidden_states
 
 
-    def decode(self, hidden_states, device, tiled=False, end_=False, tile_size=(34, 34), tile_stride=(18, 16)):
+    def decode(self, hidden_states, device, tiled=False, end_=False, tile_size=(34, 34), tile_stride=(18, 16), pbar=True):
+        self.model.clear_cache()
         hidden_states = [hidden_state.to("cpu") for hidden_state in hidden_states]
         videos = []
         for hidden_state in hidden_states:
             hidden_state = hidden_state.unsqueeze(0)
             if tiled:
-                video = self.tiled_decode(hidden_state, device, tile_size, tile_stride)
+                video = self.tiled_decode(hidden_state, device, tile_size, tile_stride, pbar=pbar)
             else:
                 if end_:
                     video = self.double_decode(hidden_state, device)
                 else:
-                    video = self.single_decode(hidden_state, device)
+                    video = self.single_decode(hidden_state, device, pbar=pbar)
             video = video.squeeze(0)
             videos.append(video)
         return videos
-
-
-    @staticmethod
-    def state_dict_converter():
-        return WanVideoVAEStateDictConverter()
-
-
-class WanVideoVAEStateDictConverter:
-
-    def __init__(self):
-        pass
-
-    def from_civitai(self, state_dict):
-        state_dict_ = {}
-        if 'model_state' in state_dict:
-            state_dict = state_dict['model_state']
-        for name in state_dict:
-            state_dict_['model.' + name] = state_dict[name]
-        return state_dict_
 
 
 class VideoVAE38_(VideoVAE_):
@@ -1384,7 +1360,10 @@ class VideoVAE38_(VideoVAE_):
                  attn_scales=[],
                  temperal_downsample=[False, True, True],
                  dropout=0.0,
-                 dtype=torch.bfloat16):
+                 dtype=torch.bfloat16,
+                 mean=None,
+                 inv_std=None,
+                 pruning_rate=0.0):
         super(VideoVAE_, self).__init__()
         self.dim = dim
         self.z_dim = z_dim
@@ -1394,21 +1373,25 @@ class VideoVAE38_(VideoVAE_):
         self.temperal_downsample = temperal_downsample
         self.temperal_upsample = temperal_downsample[::-1]
         self.dtype = dtype
+        self.mean = mean
+        self.inv_std = inv_std
 
         # modules
         self.encoder = Encoder3d_38(dim, z_dim * 2, dim_mult, num_res_blocks,
-                                    attn_scales, self.temperal_downsample, dropout)
+                                    attn_scales, self.temperal_downsample, dropout, pruning_rate)
         self.conv1 = CausalConv3d(z_dim * 2, z_dim * 2, 1)
         self.conv2 = CausalConv3d(z_dim, z_dim, 1)
         self.decoder = Decoder3d_38(dec_dim, z_dim, dim_mult, num_res_blocks,
-                                    attn_scales, self.temperal_upsample, dropout)
+                                    attn_scales, self.temperal_upsample, dropout, pruning_rate)
 
 
-    def encode(self, x, scale):
+    def encode(self, x, pbar=True, sample=False):
         self.clear_cache()
         x = patchify(x, patch_size=2)
         t = x.shape[2]
         iter_ = 1 + (t - 1) // 4
+        if pbar:
+            pbar = ProgressBar(iter_)
         for i in range(iter_):
             self._enc_conv_idx = [0]
             if i == 0:
@@ -1420,28 +1403,21 @@ class VideoVAE38_(VideoVAE_):
                                     feat_cache=self._enc_feat_map,
                                     feat_idx=self._enc_conv_idx)
                 out = torch.cat([out, out_], 2)
-        mu, log_var = self.conv1(out).chunk(2, dim=1)
-        if isinstance(scale[0], torch.Tensor):
-            scale = [s.to(dtype=mu.dtype, device=mu.device) for s in scale]
-            mu = (mu - scale[0].view(1, self.z_dim, 1, 1, 1)) * scale[1].view(
-                1, self.z_dim, 1, 1, 1)
-        else:
-            scale = scale.to(dtype=mu.dtype, device=mu.device)
-            mu = (mu - scale[0]) * scale[1]
+            if pbar:
+                pbar.update(1)
+        mu = self.conv1(out).chunk(2, dim=1)[0]
+        mu = (mu - self.mean.to(mu)) * self.inv_std.to(mu)
         self.clear_cache()
         return mu
 
 
-    def decode(self, z, scale):
+    def decode(self, z, pbar=True):
         self.clear_cache()
-        if isinstance(scale[0], torch.Tensor):
-            scale = [s.to(dtype=z.dtype, device=z.device) for s in scale]
-            z = z / scale[1].view(1, self.z_dim, 1, 1, 1) + scale[0].view(
-                1, self.z_dim, 1, 1, 1)
-        else:
-            scale = scale.to(dtype=z.dtype, device=z.device)
-            z = z / scale[1] + scale[0]
+        z = z / self.inv_std.to(z) + self.mean.to(z)
+       
         iter_ = z.shape[2]
+        if pbar:
+            pbar = ProgressBar(iter_)
         x = self.conv2(z)
         for i in range(iter_):
             self._conv_idx = [0]
@@ -1455,6 +1431,8 @@ class VideoVAE38_(VideoVAE_):
                                     feat_cache=self._feat_map,
                                     feat_idx=self._conv_idx)
                 out = torch.cat([out, out_], 2)
+            if pbar:
+                pbar.update(1)
         out = unpatchify(out, patch_size=2)
         self.clear_cache()
         return out
@@ -1462,7 +1440,7 @@ class VideoVAE38_(VideoVAE_):
 
 class WanVideoVAE38(WanVideoVAE):
 
-    def __init__(self, z_dim=48, dim=160, dtype=torch.bfloat16):
+    def __init__(self, z_dim=48, dim=160, dtype=torch.bfloat16, pruning_rate=0.0):
         super(WanVideoVAE, self).__init__()
 
         mean = [
@@ -1481,11 +1459,11 @@ class WanVideoVAE38(WanVideoVAE):
             0.5709, 0.6065, 0.6415, 0.4944, 0.5726, 1.2042, 0.5458, 1.6887,
             0.3971, 1.0600, 0.3943, 0.5537, 0.5444, 0.4089, 0.7468, 0.7744
         ]
-        self.mean = torch.tensor(mean)
-        self.std = torch.tensor(std)
-        self.scale = [self.mean, 1.0 / self.std]
+        self.mean = torch.tensor(mean).view(1, z_dim, 1, 1, 1)
+        self.inv_std = (1.0 / torch.tensor(std)).view(1, z_dim, 1, 1, 1)
         self.dtype = dtype
+        self.z_dim = z_dim
 
         # init model
-        self.model = VideoVAE38_(z_dim=z_dim, dim=dim, dtype=dtype).eval().requires_grad_(False)
+        self.model = VideoVAE38_(z_dim=z_dim, dim=dim, dtype=dtype, mean=self.mean, inv_std=self.inv_std, pruning_rate=pruning_rate).eval().requires_grad_(False)
         self.upsampling_factor = 16

@@ -1,23 +1,30 @@
 import torch
+import torch.nn as nn
 import os, gc, uuid
 from .utils import log, apply_lora
 import numpy as np
 from tqdm import tqdm
+import re
 
-from .wanvideo.modules.model import WanModel
+from .wanvideo.modules.model import WanModel, LoRALinearLayer
 from .wanvideo.modules.t5 import T5EncoderModel
 from .wanvideo.modules.clip import CLIPModel
+from .wanvideo.wan_video_vae import WanVideoVAE, WanVideoVAE38
+from .custom_linear import _replace_linear
 
 from accelerate import init_empty_weights
 from .utils import set_module_tensor_to_device
-
-from .fp8_optimization import convert_linear_with_lora_and_scale
 
 import folder_paths
 import comfy.model_management as mm
 from comfy.utils import load_torch_file, ProgressBar
 import comfy.model_base
 from comfy.sd import load_lora_for_models
+try:
+    from .gguf.gguf import _replace_with_gguf_linear, GGUFParameter
+    from gguf import GGMLQuantizationType
+except:
+    pass
 
 script_directory = os.path.dirname(os.path.abspath(__file__))
 
@@ -57,7 +64,7 @@ try:
     from comfy.latent_formats import Wan21, Wan22
     latent_format = Wan21
 except: #for backwards compatibility
-    log.warning("Wan21 latent format not found, update ComfyUI for better livepreview")
+    log.warning("WARNING: Wan21 latent format not found, update ComfyUI for better live video preview")
     from comfy.latent_formats import HunyuanVideo
     latent_format = HunyuanVideo
 
@@ -121,7 +128,10 @@ def standardize_lora_key_format(lora_sd):
             k = k.replace('pipe.dit.', 'diffusion_model.')
         if k.startswith('blocks.'):
             k = k.replace('blocks.', 'diffusion_model.blocks.')
+        if k.startswith('vace_blocks.'):
+            k = k.replace('vace_blocks.', 'diffusion_model.vace_blocks.')
         k = k.replace('.default.', '.')
+        k = k.replace('.diff_m', '.modulation.diff')
 
         # Fun LoRA format
         if k.startswith('lora_unet__'):
@@ -268,13 +278,15 @@ class WanVideoBlockSwap:
     def INPUT_TYPES(s):
         return {
             "required": {
-                "blocks_to_swap": ("INT", {"default": 20, "min": 0, "max": 40, "step": 1, "tooltip": "Number of transformer blocks to swap, the 14B model has 40, while the 1.3B model has 30 blocks"}),
+                "blocks_to_swap": ("INT", {"default": 20, "min": 0, "max": 48, "step": 1, "tooltip": "Number of transformer blocks to swap, the 14B model has 40, while the 1.3B and 5B models have 30 blocks. LongCat-video has 48"}),
                 "offload_img_emb": ("BOOLEAN", {"default": False, "tooltip": "Offload img_emb to offload_device"}),
                 "offload_txt_emb": ("BOOLEAN", {"default": False, "tooltip": "Offload time_emb to offload_device"}),
             },
             "optional": {
-                "use_non_blocking": ("BOOLEAN", {"default": True, "tooltip": "Use non-blocking memory transfer for offloading, reserves more RAM but is faster"}),
+                "use_non_blocking": ("BOOLEAN", {"default": False, "tooltip": "Use non-blocking memory transfer for offloading, reserves more RAM but is faster"}),
                 "vace_blocks_to_swap": ("INT", {"default": 0, "min": 0, "max": 15, "step": 1, "tooltip": "Number of VACE blocks to swap, the VACE model has 15 blocks"}),
+                "prefetch_blocks": ("INT", {"default": 0, "min": 0, "max": 40, "step": 1, "tooltip": "Number of blocks to prefetch ahead, can speed up processing but increases memory usage. 1 is usually enough to offset speed loss from block swapping, use the debug option to confirm it for your system"}),
+                "block_swap_debug": ("BOOLEAN", {"default": False, "tooltip": "Enable debug logging for block swapping"}),
             },
         }
     RETURN_TYPES = ("BLOCKSWAPARGS",)
@@ -317,15 +329,18 @@ class WanVideoTorchCompileSettings:
             },
             "optional": {
                 "dynamo_recompile_limit": ("INT", {"default": 128, "min": 0, "max": 1024, "step": 1, "tooltip": "torch._dynamo.config.recompile_limit"}),
+                "force_parameter_static_shapes": ("BOOLEAN", {"default": False, "tooltip": "torch._dynamo.config.force_parameter_static_shapes"}),
+                "allow_unmerged_lora_compile": ("BOOLEAN", {"default": False, "tooltip": "Allow LoRA application to be compiled with torch.compile to avoid graph breaks, causes issues with some LoRAs, mostly dynamic ones"}),
             },
         }
     RETURN_TYPES = ("WANCOMPILEARGS",)
     RETURN_NAMES = ("torch_compile_args",)
     FUNCTION = "set_args"
     CATEGORY = "WanVideoWrapper"
-    DESCRIPTION = "torch.compile settings, when connected to the model loader, torch.compile of the selected layers is attempted. Requires Triton and torch 2.5.0 is recommended"
+    DESCRIPTION = "torch.compile settings, when connected to the model loader, torch.compile of the selected layers is attempted. Requires Triton and torch > 2.7.0 is recommended"
 
-    def set_args(self, backend, fullgraph, mode, dynamic, dynamo_cache_size_limit, compile_transformer_blocks_only, dynamo_recompile_limit=128):
+    def set_args(self, backend, fullgraph, mode, dynamic, dynamo_cache_size_limit, compile_transformer_blocks_only, dynamo_recompile_limit=128,
+                 force_parameter_static_shapes=True, allow_unmerged_lora_compile=False):
 
         compile_args = {
             "backend": backend,
@@ -335,11 +350,12 @@ class WanVideoTorchCompileSettings:
             "dynamo_cache_size_limit": dynamo_cache_size_limit,
             "dynamo_recompile_limit": dynamo_recompile_limit,
             "compile_transformer_blocks_only": compile_transformer_blocks_only,
+            "force_parameter_static_shapes": force_parameter_static_shapes,
+            "allow_unmerged_lora_compile": allow_unmerged_lora_compile,
         }
 
         return (compile_args, )
 
-    
 class WanVideoLoraSelect:
     @classmethod
     def INPUT_TYPES(s):
@@ -353,7 +369,7 @@ class WanVideoLoraSelect:
                 "prev_lora":("WANVIDLORA", {"default": None, "tooltip": "For loading multiple LoRAs"}),
                 "blocks":("SELECTEDBLOCKS", ),
                 "low_mem_load": ("BOOLEAN", {"default": False, "tooltip": "Load the LORA model with less VRAM usage, slower loading. This affects ALL LoRAs, not just the current one. No effect if merge_loras is False"}),
-                "merge_loras": ("BOOLEAN", {"default": True, "tooltip": "Merge LoRAs into the model, otherwise they are loaded on the fly. Always enabled for GGUF and scaled fp8 models. This affects ALL LoRAs, not just the current one"}),
+                "merge_loras": ("BOOLEAN", {"default": True, "tooltip": "Merge LoRAs into the model, otherwise they are loaded on the fly. Always disabled for GGUF and scaled fp8 models. This affects ALL LoRAs, not just the current one"}),
             },
             "hidden": {
                 "unique_id": "UNIQUE_ID",
@@ -371,14 +387,15 @@ class WanVideoLoraSelect:
             low_mem_load = False  # Unmerged LoRAs don't need low_mem_load
         loras_list = []
 
-        strength = round(strength, 4)
-        if strength == 0.0:
-            if prev_lora is not None:
-                loras_list.extend(prev_lora)
-            return (loras_list,)
+        if not isinstance(strength, list):
+            strength = round(strength, 4)
+            if strength == 0.0:
+                if prev_lora is not None:
+                    loras_list.extend(prev_lora)
+                return (loras_list,)
 
         try:
-            lora_path = folder_paths.get_full_path("loras", lora)
+            lora_path = folder_paths.get_full_path_or_raise("loras", lora)
         except:
             lora_path = lora
 
@@ -389,7 +406,7 @@ class WanVideoLoraSelect:
             with safe_open(lora_path, framework="pt", device="cpu") as f:
                 metadata = f.metadata()
         except Exception as e:
-            print(f"Could not load metadata from {lora}: {e}")
+            log.info(f"Could not load metadata from {lora}: {e}")
 
         if unique_id and PromptServer is not None:
             try:
@@ -416,13 +433,13 @@ class WanVideoLoraSelect:
                         unique_id
                     )
             except Exception as e:
-                print(f"Error displaying metadata: {e}")
+                log.warning(f"Error displaying metadata: {e}")
                 pass
 
         lora = {
             "path": lora_path,
             "strength": strength,
-            "name": lora.split(".")[0],
+            "name": os.path.splitext(lora)[0],
             "blocks": blocks.get("selected_blocks", {}),
             "layer_filter": blocks.get("layer_filter", ""),
             "low_mem_load": low_mem_load,
@@ -433,6 +450,36 @@ class WanVideoLoraSelect:
 
         loras_list.append(lora)
         return (loras_list,)
+    
+class WanVideoLoraSelectByName(WanVideoLoraSelect):
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+               "lora_name": ("STRING", {"default": "", "multiline": False, "tooltip": "Lora filename to load"}),
+               "strength": ("FLOAT", {"default": 1.0, "min": -10.0, "max": 10.0, "step": 0.0001, "tooltip": "LORA strength, set to 0.0 to unmerge the LORA"}),
+            },
+            "optional": {
+                "prev_lora":("WANVIDLORA", {"default": None, "tooltip": "For loading multiple LoRAs"}),
+                "blocks":("SELECTEDBLOCKS", ),
+                "low_mem_load": ("BOOLEAN", {"default": False, "tooltip": "Load the LORA model with less VRAM usage, slower loading. This affects ALL LoRAs, not just the current one. No effect if merge_loras is False"}),
+                "merge_loras": ("BOOLEAN", {"default": True, "tooltip": "Merge LoRAs into the model, otherwise they are loaded on the fly. Always disabled for GGUF and scaled fp8 models. This affects ALL LoRAs, not just the current one"}),
+            },
+            "hidden": {
+                "unique_id": "UNIQUE_ID",
+            },
+        }
+    
+    def getlorapath(self, lora_name, strength, unique_id, blocks={}, prev_lora=None, low_mem_load=False, merge_loras=True):
+        lora_list = folder_paths.get_filename_list("loras")
+        lora_path = "none"
+        for lora in lora_list:
+            if lora_name in lora:
+                lora_path = lora
+                log.info(f"Found LoRA file: {lora_path}")
+        return super().getlorapath(
+            lora_path, strength, unique_id, blocks=blocks, prev_lora=prev_lora, low_mem_load=low_mem_load, merge_loras=merge_loras
+        )
     
 class WanVideoLoraSelectMulti:
     @classmethod
@@ -456,7 +503,7 @@ class WanVideoLoraSelectMulti:
                 "prev_lora":("WANVIDLORA", {"default": None, "tooltip": "For loading multiple LoRAs"}),
                 "blocks":("SELECTEDBLOCKS", ),
                 "low_mem_load": ("BOOLEAN", {"default": False, "tooltip": "Load the LORA model with less VRAM usage, slower loading. No effect if merge_loras is False"}),
-                "merge_loras": ("BOOLEAN", {"default": True, "tooltip": "Merge LoRAs into the model, otherwise they are loaded on the fly. Always enabled for GGUF and scaled fp8 models. This affects ALL LoRAs, not just the current one"}),
+                "merge_loras": ("BOOLEAN", {"default": True, "tooltip": "Merge LoRAs into the model, otherwise they are loaded on the fly. Always disabled for GGUF and scaled fp8 models. This affects ALL LoRAs, not just the current one"}),
 
             }
         }
@@ -481,18 +528,20 @@ class WanVideoLoraSelectMulti:
             (lora_4, strength_4)
         ]
         for lora_name, strength in lora_inputs:
-            s = round(strength, 4)
+            s = round(strength, 4) if not isinstance(strength, list) else strength
             if not lora_name or lora_name == "none" or s == 0.0:
                 continue
             loras_list.append({
-                "path": folder_paths.get_full_path("loras", lora_name),
+                "path": folder_paths.get_full_path_or_raise("loras", lora_name),
                 "strength": s,
-                "name": lora_name.split(".")[0],
+                "name": os.path.splitext(lora_name)[0],
                 "blocks": blocks.get("selected_blocks", {}),
                 "layer_filter": blocks.get("layer_filter", ""),
                 "low_mem_load": low_mem_load,
                 "merge_loras": merge_loras,
             })
+        if len(loras_list) == 0:
+            return None,
         return (loras_list,)
     
 class WanVideoVACEModelSelect:
@@ -500,21 +549,45 @@ class WanVideoVACEModelSelect:
     def INPUT_TYPES(s):
         return {
             "required": {
-                "vace_model": (folder_paths.get_filename_list("diffusion_models"), {"tooltip": "These models are loaded from the 'ComfyUI/models/diffusion_models' VACE model to use when not using model that has it included"}),
+                "vace_model": (folder_paths.get_filename_list("unet_gguf") + folder_paths.get_filename_list("diffusion_models"), {"tooltip": "These models are loaded from the 'ComfyUI/models/diffusion_models' VACE model to use when not using model that has it included"}),
             },
         }
 
     RETURN_TYPES = ("VACEPATH",)
-    RETURN_NAMES = ("vace_model", )
+    RETURN_NAMES = ("extra_model", )
     FUNCTION = "getvacepath"
     CATEGORY = "WanVideoWrapper"
     DESCRIPTION = "VACE model to use when not using model that has it included, loaded from 'ComfyUI/models/diffusion_models'"
 
     def getvacepath(self, vace_model):
-        vace_model = {
-            "path": folder_paths.get_full_path("diffusion_models", vace_model),
-        }
+        vace_model = [{"path": folder_paths.get_full_path_or_raise("diffusion_models", vace_model)}]
         return (vace_model,)
+    
+class WanVideoExtraModelSelect:
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "extra_model": (folder_paths.get_filename_list("unet_gguf") + folder_paths.get_filename_list("diffusion_models"), {"tooltip": "These models are loaded from the 'ComfyUI/models/diffusion_models' path to extra state dict to add to the main model"}),
+            },
+            "optional": {
+                "prev_model":("VACEPATH", {"default": None, "tooltip": "For loading multiple extra models"}),
+            },
+        }
+
+    RETURN_TYPES = ("VACEPATH",)
+    RETURN_NAMES = ("extra_model", )
+    FUNCTION = "getmodelpath"
+    CATEGORY = "WanVideoWrapper"
+    DESCRIPTION = "Extra model to load and add to the main model, ie. VACE or MTV Crafter 'ComfyUI/models/diffusion_models'"
+
+    def getmodelpath(self, extra_model, prev_model=None):
+        extra_model = {"path": folder_paths.get_full_path_or_raise("diffusion_models", extra_model)}
+        if prev_model is not None and isinstance(prev_model, list):
+            extra_model_list = prev_model + [extra_model]
+        else:
+            extra_model_list = [extra_model]
+        return (extra_model_list,)
 
 class WanVideoLoraBlockEdit:
     def __init__(self):
@@ -661,18 +734,21 @@ class WanVideoSetLoRAs:
         
         patcher = model.clone()
         
-        lora_low_mem_load = merge_loras = False
+        merge_loras = False
         for l in lora:
-            lora_low_mem_load = l.get("low_mem_load", False)
             merge_loras = l.get("merge_loras", True)
-        if lora_low_mem_load is True or merge_loras is True:
-            raise ValueError("Set LoRA node does not use low_mem_load and can't merge LoRAs, disable low_mem_load when and merge_loras in the LoRA select node.")
-
+        if merge_loras is True:
+            raise ValueError("Set LoRA node does not use low_mem_load and can't merge LoRAs, disable 'merge_loras' in the LoRA select node.")
         
+        patcher.model_options['transformer_options']["lora_scheduling_enabled"] = False
         for l in lora:
             log.info(f"Loading LoRA: {l['name']} with strength: {l['strength']}")
             lora_path = l["path"]
             lora_strength = l["strength"]
+            if isinstance(lora_strength, list):
+                if merge_loras:
+                    raise ValueError("LoRA strength should be a single value when merge_loras=True")
+                patcher.model_options['transformer_options']["lora_scheduling_enabled"] = True
             if lora_strength == 0:
                 log.warning(f"LoRA {lora_path} has strength 0, skipping...")
                 continue
@@ -683,6 +759,10 @@ class WanVideoSetLoRAs:
             lora_sd = standardize_lora_key_format(lora_sd)
             if l["blocks"]:
                 lora_sd = filter_state_dict_by_blocks(lora_sd, l["blocks"], l.get("layer_filter", []))
+
+            # Filter out any LoRA keys containing 'img' if the base model state_dict has no 'img' keys
+            if not any('img' in k for k in model.model.diffusion_model.state_dict().keys()):
+                lora_sd = {k: v for k, v in lora_sd.items() if 'img' not in k}
             
             if "diffusion_model.patch_embedding.lora_A.weight" in lora_sd:
                 raise NotImplementedError("Control LoRA patching is not implemented in this node.")
@@ -691,12 +771,221 @@ class WanVideoSetLoRAs:
             
             del lora_sd
 
-        if 'transformer_options' not in patcher.model_options:
-            patcher.model_options['transformer_options'] = {}
-
-        patcher.model_options['transformer_options']["linear_with_lora"] = True
-
         return (patcher,)
+
+def rename_fuser_block(name):
+    # map fuser blocks to main blocks
+    new_name = name
+    if "face_adapter.fuser_blocks." in name:
+        match = re.search(r'face_adapter\.fuser_blocks\.(\d+)\.', name)
+        if match:
+            fuser_block_num = int(match.group(1))
+            main_block_num = fuser_block_num * 5
+            new_name = name.replace(f"face_adapter.fuser_blocks.{fuser_block_num}.", f"blocks.{main_block_num}.fuser_block.")
+    return new_name
+
+def load_weights(transformer, sd=None, weight_dtype=None, base_dtype=None, 
+                 transformer_load_device=None, block_swap_args=None, gguf=False, reader=None, patcher=None, compile_args=None):
+    params_to_keep = {"time_in", "patch_embedding", "time_", "modulation", "text_embedding", 
+                      "adapter", "add", "ref_conv", "casual_audio_encoder", "cond_encoder", "frame_packer", "audio_proj_glob", "face_encoder", "fuser_block"}
+    param_count = sum(1 for _ in transformer.named_parameters())
+    pbar = ProgressBar(param_count)
+    cnt = 0
+    block_idx = vace_block_idx = None
+
+    if gguf:
+        log.info("Using GGUF to load and assign model weights to device...")
+
+        # Prepare sd from GGUF readers
+
+        # handle possible non-GGUF weights
+        extra_sd = {}
+        for key, value in sd.items():
+            if value.device != torch.device("meta"):
+                extra_sd[key] = value
+
+        sd = {}
+        all_tensors = []
+        for r in reader:
+            all_tensors.extend(r.tensors)
+        for tensor in all_tensors:
+            name = rename_fuser_block(tensor.name)
+            if "glob" not in name and "audio_proj" in name:
+                name = name.replace("audio_proj", "multitalk_audio_proj")
+            load_device = device
+            if "vace_blocks." in name:
+                try:
+                    vace_block_idx = int(name.split("vace_blocks.")[1].split(".")[0])
+                except Exception:
+                    vace_block_idx = None
+            elif "blocks." in name and "face" not in name:
+                try:
+                    block_idx = int(name.split("blocks.")[1].split(".")[0])
+                except Exception:
+                    block_idx = None
+
+            if block_swap_args is not None:
+                if block_idx is not None:
+                    if block_idx >= len(transformer.blocks) - block_swap_args.get("blocks_to_swap", 0):
+                        load_device = offload_device
+                elif vace_block_idx is not None:
+                    if vace_block_idx >= len(transformer.vace_blocks) - block_swap_args.get("vace_blocks_to_swap", 0):
+                        load_device = offload_device
+                        
+            is_gguf_quant = tensor.tensor_type not in [GGMLQuantizationType.F32, GGMLQuantizationType.F16]
+            weights = torch.from_numpy(tensor.data.copy()).to(load_device)
+            sd[name] = GGUFParameter(weights, quant_type=tensor.tensor_type) if is_gguf_quant else weights
+        sd.update(extra_sd)
+        del all_tensors, extra_sd
+
+        if not getattr(transformer, "gguf_patched", False):
+            transformer = _replace_with_gguf_linear(
+                transformer, base_dtype, sd, patches=patcher.patches, compile_args=compile_args
+            )
+            transformer.gguf_patched = True
+    else:
+        log.info("Using accelerate to load and assign model weights to device...")
+    named_params = transformer.named_parameters()
+
+    for name, param in tqdm(named_params,
+            desc=f"Loading transformer parameters to {transformer_load_device}",
+            total=param_count,
+            leave=True):
+        block_idx = vace_block_idx = None
+        if "vace_blocks." in name:
+            try:
+                vace_block_idx = int(name.split("vace_blocks.")[1].split(".")[0])
+            except Exception:
+                vace_block_idx = None
+        elif "blocks." in name and "face" not in name:
+            try:
+                block_idx = int(name.split("blocks.")[1].split(".")[0])
+            except Exception:
+                block_idx = None
+
+        if "loras" in name or "controlnet" in name:
+            continue
+
+        # GGUF: skip GGUFParameter params
+        if gguf and isinstance(param, GGUFParameter):
+            continue
+        
+        key = name.replace("_orig_mod.", "")
+        value=sd[key]
+
+        if gguf:
+            dtype_to_use = torch.float32 if "patch_embedding" in name or "motion_encoder" in name else base_dtype
+        else:
+            dtype_to_use = base_dtype if any(keyword in name for keyword in params_to_keep) else weight_dtype
+            dtype_to_use = weight_dtype if value.dtype == weight_dtype else dtype_to_use
+            scale_key = key.replace(".weight", ".scale_weight")
+            if scale_key in sd:
+                dtype_to_use = value.dtype
+            if "bias" in name or "img_emb" in name:
+                dtype_to_use = base_dtype
+            if "patch_embedding" in name or "motion_encoder" in name:
+                dtype_to_use = torch.float32
+            if "modulation" in name or "norm" in name:
+                dtype_to_use = value.dtype if value.dtype == torch.float32 else base_dtype
+
+        load_device = transformer_load_device
+        if block_swap_args is not None:
+            load_device = device
+            if block_idx is not None:
+                if block_idx >= len(transformer.blocks) - block_swap_args.get("blocks_to_swap", 0):
+                    load_device = offload_device
+            elif vace_block_idx is not None:
+                if vace_block_idx >= len(transformer.vace_blocks) - block_swap_args.get("vace_blocks_to_swap", 0):
+                    load_device = offload_device
+        # Set tensor to device
+        set_module_tensor_to_device(transformer, name, device=load_device, dtype=dtype_to_use, value=value)
+        cnt += 1
+        if cnt % 100 == 0:
+            pbar.update(100)
+
+    #[print(name, param.device, param.dtype) for name, param in transformer.named_parameters()]
+
+    pbar.update_absolute(0)
+
+def patch_control_lora(transformer, device):
+    log.info("Control-LoRA detected, patching model...")
+
+    in_cls = transformer.patch_embedding.__class__ # nn.Conv3d
+    old_in_dim = transformer.in_dim # 16
+    new_in_dim = 32
+    
+    new_in = in_cls(
+        new_in_dim,
+        transformer.patch_embedding.out_channels,
+        transformer.patch_embedding.kernel_size,
+        transformer.patch_embedding.stride,
+        transformer.patch_embedding.padding,
+    ).to(device=device, dtype=torch.float32)
+    
+    new_in.weight.zero_()
+    new_in.bias.zero_()
+    
+    new_in.weight[:, :old_in_dim].copy_(transformer.patch_embedding.weight)
+    new_in.bias.copy_(transformer.patch_embedding.bias)
+    
+    transformer.patch_embedding = new_in
+    transformer.expanded_patch_embedding = new_in
+
+def patch_stand_in_lora(transformer, lora_sd, transformer_load_device, base_dtype, lora_strength):
+    if "diffusion_model.blocks.0.self_attn.q_loras.down.weight" in lora_sd:                        
+        log.info("Stand-In LoRA detected")
+        for block in transformer.blocks:
+            block.self_attn.q_loras = LoRALinearLayer(transformer.dim, transformer.dim, rank=128, device=transformer_load_device, dtype=base_dtype, strength=lora_strength)
+            block.self_attn.k_loras = LoRALinearLayer(transformer.dim, transformer.dim, rank=128, device=transformer_load_device, dtype=base_dtype, strength=lora_strength)
+            block.self_attn.v_loras = LoRALinearLayer(transformer.dim, transformer.dim, rank=128, device=transformer_load_device, dtype=base_dtype, strength=lora_strength)
+            for lora in [block.self_attn.q_loras, block.self_attn.k_loras, block.self_attn.v_loras]:
+                for param in lora.parameters():
+                    param.requires_grad = False
+        for name, param in transformer.named_parameters():
+            if "lora" in name:
+                param.data.copy_(lora_sd["diffusion_model." + name].to(param.device, dtype=param.dtype))
+
+def add_lora_weights(patcher, lora, base_dtype, merge_loras=False):
+    unianimate_sd = None
+    control_lora=False
+    #spacepxl's control LoRA patch
+    for l in lora:
+        log.info(f"Loading LoRA: {l['name']} with strength: {l['strength']}")
+        lora_path = l["path"]
+        lora_strength = l["strength"]
+        if isinstance(lora_strength, list):
+            if merge_loras:
+                raise ValueError("LoRA strength should be a single value when merge_loras=True")
+            patcher.model.diffusion_model.lora_scheduling_enabled = True
+        if lora_strength == 0:
+            log.warning(f"LoRA {lora_path} has strength 0, skipping...")
+            continue
+        lora_sd = load_torch_file(lora_path, safe_load=True)
+        if "dwpose_embedding.0.weight" in lora_sd: #unianimate
+            from .unianimate.nodes import update_transformer
+            log.info("Unianimate LoRA detected, patching model...")
+            patcher.model.diffusion_model, unianimate_sd = update_transformer(patcher.model.diffusion_model, lora_sd)
+
+        lora_sd = standardize_lora_key_format(lora_sd)
+
+        if l["blocks"]:
+            lora_sd = filter_state_dict_by_blocks(lora_sd, l["blocks"], l.get("layer_filter", []))
+
+        # Filter out any LoRA keys containing 'img' if the base model state_dict has no 'img' keys
+        #if not any('img' in k for k in sd.keys()):
+        #    lora_sd = {k: v for k, v in lora_sd.items() if 'img' not in k}
+        
+        if "diffusion_model.patch_embedding.lora_A.weight" in lora_sd:
+            control_lora = True
+        #stand-in LoRA patch
+        if "diffusion_model.blocks.0.self_attn.q_loras.down.weight" in lora_sd:
+            patch_stand_in_lora(patcher.model.diffusion_model, lora_sd, device, base_dtype, lora_strength)
+        # normal LoRA patch
+        else:
+            patcher, _ = load_lora_for_models(patcher, None, lora_sd, lora_strength, 0)
+        
+        del lora_sd
+    return patcher, control_lora, unianimate_sd
 
 #region Model loading
 class WanVideoModelLoader:
@@ -707,8 +996,9 @@ class WanVideoModelLoader:
                 "model": (folder_paths.get_filename_list("unet_gguf") + folder_paths.get_filename_list("diffusion_models"), {"tooltip": "These models are loaded from the 'ComfyUI/models/diffusion_models' -folder",}),
 
             "base_precision": (["fp32", "bf16", "fp16", "fp16_fast"], {"default": "bf16"}),
-            "quantization": (["disabled", "fp8_e4m3fn", "fp8_e4m3fn_fast", "fp8_e5m2", "fp8_e4m3fn_fast_no_ffn", "fp8_e4m3fn_scaled", "fp8_e5m2_scaled"], {"default": "disabled", "tooltip": "optional quantization method"}),
-            "load_device": (["main_device", "offload_device"], {"default": "main_device", "tooltip": "Initial device to load the model to, NOT recommended with the larger models unless you have 48GB+ VRAM"}),
+            "quantization": (["disabled", "fp8_e4m3fn", "fp8_e4m3fn_fast", "fp8_e4m3fn_scaled", "fp8_e4m3fn_scaled_fast", "fp8_e5m2", "fp8_e5m2_fast", "fp8_e5m2_scaled", "fp8_e5m2_scaled_fast"], {"default": "disabled", 
+                            "tooltip": "Optional quantization method, 'disabled' acts as autoselect based by weights. Scaled modes only work with matching weights, _fast modes (fp8 matmul) require CUDA compute capability >= 8.9 (NVIDIA 4000 series and up), e4m3fn generally can not be torch.compiled on compute capability < 8.9 (3000 series and under)"}),
+            "load_device": (["main_device", "offload_device"], {"default": "offload_device", "tooltip": "Initial device to load the model to, NOT recommended with the larger models unless you have 48GB+ VRAM"}),
             },
             "optional": {
                 "attention_mode": ([
@@ -717,16 +1007,18 @@ class WanVideoModelLoader:
                     "flash_attn_3",
                     "sageattn",
                     "sageattn_3",
-                    "flex_attention",
                     "radial_sage_attention",
+                    "sageattn_compiled",
                     ], {"default": "sdpa"}),
                 "compile_args": ("WANCOMPILEARGS", ),
                 "block_swap_args": ("BLOCKSWAPARGS", ),
                 "lora": ("WANVIDLORA", {"default": None}),
                 "vram_management_args": ("VRAM_MANAGEMENTARGS", {"default": None, "tooltip": "Alternative offloading method from DiffSynth-Studio, more aggressive in reducing memory use than block swapping, but can be slower"}),
-                "vace_model": ("VACEPATH", {"default": None, "tooltip": "VACE model to use when not using model that has it included"}),
+                "extra_model": ("VACEPATH", {"default": None, "tooltip": "Extra model to add to the main model, ie. VACE or MTV Crafter"}),
                 "fantasytalking_model": ("FANTASYTALKINGMODEL", {"default": None, "tooltip": "FantasyTalking model https://github.com/Fantasy-AMAP"}),
                 "multitalk_model": ("MULTITALKMODEL", {"default": None, "tooltip": "Multitalk model"}),
+                "fantasyportrait_model": ("FANTASYPORTRAITMODEL", {"default": None, "tooltip": "FantasyPortrait model"}),
+                "rms_norm_function": (["default", "pytorch"], {"default": "default", "tooltip": "RMSNorm function to use, 'pytorch' is the new native torch RMSNorm, which is faster (when not using torch.compile mostly) but changes results slightly. 'default' is the original WanRMSNorm"}),
             }
         }
 
@@ -736,20 +1028,21 @@ class WanVideoModelLoader:
     CATEGORY = "WanVideoWrapper"
 
     def loadmodel(self, model, base_precision, load_device,  quantization,
-                  compile_args=None, attention_mode="sdpa", block_swap_args=None, lora=None, vram_management_args=None, vace_model=None, fantasytalking_model=None, multitalk_model=None):
+                  compile_args=None, attention_mode="sdpa", block_swap_args=None, lora=None, vram_management_args=None, extra_model=None, vace_model=None,
+                  fantasytalking_model=None, multitalk_model=None, fantasyportrait_model=None, rms_norm_function="default"):
         assert not (vram_management_args is not None and block_swap_args is not None), "Can't use both block_swap_args and vram_management_args at the same time"
-        
+        if vace_model is not None:
+            extra_model = vace_model
         lora_low_mem_load = merge_loras = False
         if lora is not None:
-            for l in lora:
-                lora_low_mem_load = l.get("low_mem_load", False)
-                merge_loras = l.get("merge_loras", True)
+            merge_loras = any(l.get("merge_loras", True) for l in lora)
+            lora_low_mem_load = any(l.get("low_mem_load", False) for l in lora)
 
         transformer = None
         mm.unload_all_models()
         mm.cleanup_models()
         mm.soft_empty_cache()
-        manual_offloading = True
+
         if "sage" in attention_mode:
             try:
                 from sageattention import sageattn
@@ -765,10 +1058,10 @@ class WanVideoModelLoader:
             if merge_loras is True:
                 raise ValueError("GGUF models do not support LoRA merging, please disable merge_loras in the LoRA select node.")
 
-                
-        manual_offloading = True
         transformer_load_device = device if load_device == "main_device" else offload_device
-        
+        if lora is not None and not merge_loras:
+            transformer_load_device = offload_device
+
         base_dtype = {"fp8_e4m3fn": torch.float8_e4m3fn, "fp8_e4m3fn_fast": torch.float8_e4m3fn, "bf16": torch.bfloat16, "fp16": torch.float16, "fp16_fast": torch.float16, "fp32": torch.float32}[base_precision]
         
         if base_precision == "fp16_fast":
@@ -785,66 +1078,145 @@ class WanVideoModelLoader:
  
 
         model_path = folder_paths.get_full_path_or_raise("diffusion_models", model)
-      
+
+        gguf_reader = None
         if not gguf:
             sd = load_torch_file(model_path, device=transformer_load_device, safe_load=True)
         else:
-            from diffusers.models.model_loading_utils import load_gguf_checkpoint
-            sd = load_gguf_checkpoint(model_path)
-        
+            gguf_reader=[]
+            from .gguf.gguf import load_gguf
+            sd, reader = load_gguf(model_path)
+            gguf_reader.append(reader)
+
+        # Ovi
+        extra_audio_model = False
+        if any(key.startswith("video_model.") for key in sd.keys()):
+            sd = {key.replace("video_model.", "", 1).replace("modulation.modulation", "modulation"): value for key, value in sd.items()}
+        if any(key.startswith("audio_model.") for key in sd.keys()) and any(key.startswith("blocks.") for key in sd.keys()):
+            extra_audio_model = True
+                
+
+        is_wananimate = "pose_patch_embedding.weight" in sd
+        # rename WanAnimate face fuser block keys to insert into main blocks instead
+        if is_wananimate:
+            for key in list(sd.keys()):
+                new_key = rename_fuser_block(key)
+                if new_key != key:
+                    sd[new_key] = sd.pop(key)
+
+        is_scaled_fp8 = False
+
         if quantization == "disabled":
             for k, v in sd.items():
                 if isinstance(v, torch.Tensor):
                     if v.dtype == torch.float8_e4m3fn:
                         quantization = "fp8_e4m3fn"
                         if "scaled_fp8" in sd:
+                            is_scaled_fp8 = True
                             quantization = "fp8_e4m3fn_scaled"
                         break
                     elif v.dtype == torch.float8_e5m2:
                         quantization = "fp8_e5m2"
                         if "scaled_fp8" in sd:
+                            is_scaled_fp8 = True
                             quantization = "fp8_e5m2_scaled"
                         break
 
-        if "scaled_fp8" in sd and "scaled" not in quantization:
+        scale_weights = {}
+        if "fp8" in quantization:
+            for k, v in sd.items():
+                if k.endswith(".scale_weight"):
+                    is_scaled_fp8 = True
+                    break
+
+        if is_scaled_fp8 and "scaled" not in quantization:
+            quantization = quantization + "_scaled"
+
+        if torch.cuda.is_available():
+            #only warning for now
+            major, minor = torch.cuda.get_device_capability(device)
+            log.info(f"CUDA Compute Capability: {major}.{minor}")
+            if compile_args is not None and "e4" in quantization and (major, minor) < (8, 9):
+                log.warning("WARNING: Torch.compile with fp8_e4m3fn weights on CUDA compute capability < 8.9 may not be supported. Please use fp8_e5m2, GGUF or higher precision instead, or check the latest triton version that adds support for older architectures https://github.com/woct0rdho/triton-windows/releases/tag/v3.5.0-windows.post21")
+
+        if is_scaled_fp8 and "scaled" not in quantization:
             raise ValueError("The model is a scaled fp8 model, please set quantization to '_scaled'")
+        if not is_scaled_fp8 and "scaled" in quantization:
+            raise ValueError("The model is not a scaled fp8 model, please disable '_scaled' in quantization")
 
         if "vace_blocks.0.after_proj.weight" in sd and not "patch_embedding.weight" in sd:
             raise ValueError("You are attempting to load a VACE module as a WanVideo model, instead you should use the vace_model input and matching T2V base model")
 
-        if vace_model is not None:
-            if gguf:
-                if not vace_model["path"].endswith(".gguf"):
-                    raise ValueError("With GGUF main model the VACE module must also be a GGUF quantized, if the main model already has VACE included, you can disconnect the VACE module loader")
-                vace_sd = load_gguf_checkpoint(model_path)
-            else:
-                vace_sd = load_torch_file(vace_model["path"], device=transformer_load_device, safe_load=True)
-            sd.update(vace_sd)
+        # currently this can be VACE, MTV-Crafter, Lynx or Ovi-audio weights
+        if extra_model is not None:
+            for _model in extra_model:
+                print("Loading extra model: ", _model["path"])
+                if gguf:
+                    if not _model["path"].endswith(".gguf"):
+                        raise ValueError("With GGUF main model the extra model must also be GGUF quantized, if the main model already has VACE included, you can disconnect the extra module loader")
+                    extra_sd, extra_reader = load_gguf(_model["path"])
+                    gguf_reader.append(extra_reader)
+                    del extra_reader
+                else:
+                    if _model["path"].endswith(".gguf"):
+                        raise ValueError("With GGUF extra model the main model must also be GGUF quantized model")
+                    extra_sd = load_torch_file(_model["path"], device=transformer_load_device, safe_load=True)
+                if "audio_model.patch_embedding.0.weight" in extra_sd:
+                    extra_audio_model = True
+                sd.update(extra_sd)
+                del extra_sd
 
         first_key = next(iter(sd))
+        if first_key.startswith("audio_model.") and not extra_audio_model:
+            sd = {key.replace("audio_model.", "", 1): value for key, value in sd.items()}
         if first_key.startswith("model.diffusion_model."):
-            new_sd = {}
-            for key, value in sd.items():
-                new_key = key.replace("model.diffusion_model.", "", 1)
-                new_sd[new_key] = value
-            sd = new_sd
+            sd = {key.replace("model.diffusion_model.", "", 1): value for key, value in sd.items()}
         elif first_key.startswith("model."):
-            new_sd = {}
-            for key, value in sd.items():
-                new_key = key.replace("model.", "", 1)
-                new_sd[new_key] = value
-            sd = new_sd
-        if not "patch_embedding.weight" in sd:
-            raise ValueError("Invalid WanVideo model selected")
-        dim = sd["patch_embedding.weight"].shape[0]
+            sd = {key.replace("model.", "", 1): value for key, value in sd.items()}
+
+        if "patch_embedding.weight" in sd:
+            dim = sd["patch_embedding.weight"].shape[0]
+            in_channels = sd["patch_embedding.weight"].shape[1]
+        elif "patch_embedding.0.weight" in sd:
+            dim = sd["patch_embedding.0.weight"].shape[0]
+            in_channels = sd["patch_embedding.0.weight"].shape[1]
+        else:
+            raise ValueError("No patch_embedding weight found, is the selected model a full WanVideo model?")
+
         in_features = sd["blocks.0.self_attn.k.weight"].shape[1]
         out_features = sd["blocks.0.self_attn.k.weight"].shape[0]
-        in_channels = sd["patch_embedding.weight"].shape[1]
         log.info(f"Detected model in_channels: {in_channels}")
-        ffn_dim = sd["blocks.0.ffn.0.bias"].shape[0]
-        ffn2_dim = sd["blocks.0.ffn.2.weight"].shape[1]
 
-        if not "text_embedding.0.weight" in sd:
+        if "blocks.0.ffn.0.bias" in sd:
+            ffn_dim = sd["blocks.0.ffn.0.bias"].shape[0]
+            ffn2_dim = sd["blocks.0.ffn.2.weight"].shape[1]
+        else:
+            ffn_dim = sd["blocks.0.ffn.w1.weight"].shape[0]
+            ffn2_dim = sd["blocks.0.ffn.w1.weight"].shape[1]
+
+        patch_size=(1, 2, 2)
+        if "patch_embedding.0.weight" in sd:
+            patch_size = [1]
+
+        is_humo = "audio_proj.audio_proj_glob_1.layer.weight" in sd
+        is_wananimate = "pose_patch_embedding.weight" in sd
+
+        #lynx
+        lynx_ip_layers = lynx_ref_layers = None
+        if "blocks.0.self_attn.ref_adapter.to_k_ref.weight" in sd:
+            log.info("Lynx full reference adapter detected")
+            lynx_ref_layers = "full"
+        if "blocks.0.cross_attn.ip_adapter.registers" in sd:
+            log.info("Lynx full IP adapter detected")
+            lynx_ip_layers = "full"
+        elif "blocks.0.cross_attn.ip_adapter.to_v_ip.weight" in sd:
+            log.info("Lynx lite IP adapter detected")
+            lynx_ip_layers = "lite"
+
+        model_type = "t2v"
+        if "audio_injector.injector.0.k.weight" in sd:
+            model_type = "s2v"
+        elif not "text_embedding.0.weight" in sd:
             model_type = "no_cross_attn" #minimaxremover
         elif "model_type.Wan2_1-FLF2V-14B-720P" in sd or "img_emb.emb_pos" in sd or "flf2v" in model.lower():
             model_type = "fl2v"
@@ -867,6 +1239,9 @@ class WanVideoModelLoader:
             num_layers = 30
             out_dim = 48
             model_type = "t2v" #5B no img crossattn
+        elif dim == 4096: #longcat
+            num_heads = 32
+            num_layers = 48
         else: #1.3B
             num_heads = 12
             num_layers = 30
@@ -882,7 +1257,7 @@ class WanVideoModelLoader:
                 vace_layers = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28]
             vace_in_dim = 96
 
-        log.info(f"Model type: {model_type}, num_heads: {num_heads}, num_layers: {num_layers}")
+        log.info(f"Model cross attention type: {model_type}, num_heads: {num_heads}, num_layers: {num_layers}")
 
         teacache_coefficients_map = {
             "1_3B": {
@@ -901,6 +1276,15 @@ class WanVideoModelLoader:
                 "e": [-114.36346466, 65.26524496, -18.82220707, 4.91518089, -0.23412683],
                 "e0": [8.10705460e+03, 2.13393892e+03, -3.72934672e+02, 1.66203073e+01, -4.17769401e-02],
             },
+            # Placeholders until TeaCache for Wan2.2 is obtained
+            "14B_2.2": {
+                "e": [-5784.54975374, 5449.50911966, -1811.16591783, 256.27178429, -13.02252404],
+                "e0": [-3.03318725e+05, 4.90537029e+04, -2.65530556e+03, 5.87365115e+01, -3.15583525e-01],
+            },
+            "i2v_14B_2.2":{
+                "e": [-114.36346466, 65.26524496, -18.82220707, 4.91518089, -0.23412683],
+                "e0": [8.10705460e+03, 2.13393892e+03, -3.72934672e+02, 1.66203073e+01, -4.17769401e-02],
+            },
         }
 
         magcache_ratios_map = {
@@ -908,6 +1292,8 @@ class WanVideoModelLoader:
             "14B": np.array([1.0]*2+[1.02504, 1.03017, 1.00025, 1.00251, 0.9985, 0.99962, 0.99779, 0.99771, 0.9966, 0.99658, 0.99482, 0.99476, 0.99467, 0.99451, 0.99664, 0.99656, 0.99434, 0.99431, 0.99533, 0.99545, 0.99468, 0.99465, 0.99438, 0.99434, 0.99516, 0.99517, 0.99384, 0.9938, 0.99404, 0.99401, 0.99517, 0.99516, 0.99409, 0.99408, 0.99428, 0.99426, 0.99347, 0.99343, 0.99418, 0.99416, 0.99271, 0.99269, 0.99313, 0.99311, 0.99215, 0.99215, 0.99218, 0.99215, 0.99216, 0.99217, 0.99163, 0.99161, 0.99138, 0.99135, 0.98982, 0.9898, 0.98996, 0.98995, 0.9887, 0.98866, 0.98772, 0.9877, 0.98767, 0.98765, 0.98573, 0.9857, 0.98501, 0.98498, 0.9838, 0.98376, 0.98177, 0.98173, 0.98037, 0.98035, 0.97678, 0.97677, 0.97546, 0.97543, 0.97184, 0.97183, 0.96711, 0.96708, 0.96349, 0.96345, 0.95629, 0.95625, 0.94926, 0.94929, 0.93964, 0.93961, 0.92511, 0.92504, 0.90693, 0.90678, 0.8796, 0.87945, 0.86111, 0.86189]),
             "i2v_480": np.array([1.0]*2+[0.98783, 0.98993, 0.97559, 0.97593, 0.98311, 0.98319, 0.98202, 0.98225, 0.9888, 0.98878, 0.98762, 0.98759, 0.98957, 0.98971, 0.99052, 0.99043, 0.99383, 0.99384, 0.98857, 0.9886, 0.99065, 0.99068, 0.98845, 0.98847, 0.99057, 0.99057, 0.98957, 0.98961, 0.98601, 0.9861, 0.98823, 0.98823, 0.98756, 0.98759, 0.98808, 0.98814, 0.98721, 0.98724, 0.98571, 0.98572, 0.98543, 0.98544, 0.98157, 0.98165, 0.98411, 0.98413, 0.97952, 0.97953, 0.98149, 0.9815, 0.9774, 0.97742, 0.97825, 0.97826, 0.97355, 0.97361, 0.97085, 0.97087, 0.97056, 0.97055, 0.96588, 0.96587, 0.96113, 0.96124, 0.9567, 0.95681, 0.94961, 0.94969, 0.93973, 0.93988, 0.93217, 0.93224, 0.91878, 0.91896, 0.90955, 0.90954, 0.92617, 0.92616]),
             "i2v_720": np.array([1.0]*2+[0.99428, 0.99498, 0.98588, 0.98621, 0.98273, 0.98281, 0.99018, 0.99023, 0.98911, 0.98917, 0.98646, 0.98652, 0.99454, 0.99456, 0.9891, 0.98909, 0.99124, 0.99127, 0.99102, 0.99103, 0.99215, 0.99212, 0.99515, 0.99515, 0.99576, 0.99572, 0.99068, 0.99072, 0.99097, 0.99097, 0.99166, 0.99169, 0.99041, 0.99042, 0.99201, 0.99198, 0.99101, 0.99101, 0.98599, 0.98603, 0.98845, 0.98844, 0.98848, 0.98851, 0.98862, 0.98857, 0.98718, 0.98719, 0.98497, 0.98497, 0.98264, 0.98263, 0.98389, 0.98393, 0.97938, 0.9794, 0.97535, 0.97536, 0.97498, 0.97499, 0.973, 0.97301, 0.96827, 0.96828, 0.96261, 0.96263, 0.95335, 0.9534, 0.94649, 0.94655, 0.93397, 0.93414, 0.91636, 0.9165, 0.89088, 0.89109, 0.8679, 0.86768]),
+            "14B_2.2": np.array([1.0]*2+[0.99505, 0.99389, 0.99441, 0.9957, 0.99558, 0.99551, 0.99499, 0.9945, 0.99534, 0.99548, 0.99468, 0.9946, 0.99463, 0.99458, 0.9946, 0.99453, 0.99408, 0.99404, 0.9945, 0.99441, 0.99409, 0.99398, 0.99403, 0.99397, 0.99382, 0.99377, 0.99349, 0.99343, 0.99377, 0.99378, 0.9933, 0.99328, 0.99303, 0.99301, 0.99217, 0.99216, 0.992, 0.99201, 0.99201, 0.99202, 0.99133, 0.99132, 0.99112, 0.9911, 0.99155, 0.99155, 0.98958, 0.98957, 0.98959, 0.98958, 0.98838, 0.98835, 0.98826, 0.98825, 0.9883, 0.98828, 0.98711, 0.98709, 0.98562, 0.98561, 0.98511, 0.9851, 0.98414, 0.98412, 0.98284, 0.98282, 0.98104, 0.98101, 0.97981, 0.97979, 0.97849, 0.97849, 0.97557, 0.97554, 0.97398, 0.97395, 0.97171, 0.97166, 0.96917, 0.96913, 0.96511, 0.96507, 0.96263, 0.96257, 0.95839, 0.95835, 0.95483, 0.95475, 0.94942, 0.94936, 0.9468, 0.94678, 0.94583, 0.94594, 0.94843, 0.94872, 0.96949, 0.97015]),
+            "i2v_14B_2.2": np.array([1.0]*2+[0.99512, 0.99559, 0.99559, 0.99561, 0.99595, 0.99577, 0.99512, 0.99512, 0.99546, 0.99534, 0.99543, 0.99531, 0.99496, 0.99491, 0.99504, 0.99499, 0.99444, 0.99449, 0.99481, 0.99481, 0.99435, 0.99435, 0.9943, 0.99431, 0.99411, 0.99406, 0.99373, 0.99376, 0.99413, 0.99405, 0.99363, 0.99359, 0.99335, 0.99331, 0.99244, 0.99243, 0.99229, 0.99229, 0.99239, 0.99236, 0.99163, 0.9916, 0.99149, 0.99151, 0.99191, 0.99192, 0.9898, 0.98981, 0.9899, 0.98987, 0.98849, 0.98849, 0.98846, 0.98846, 0.98861, 0.98861, 0.9874, 0.98738, 0.98588, 0.98589, 0.98539, 0.98534, 0.98444, 0.98439, 0.9831, 0.98309, 0.98119, 0.98118, 0.98001, 0.98, 0.97862, 0.97859, 0.97555, 0.97558, 0.97392, 0.97388, 0.97152, 0.97145, 0.96871, 0.9687, 0.96435, 0.96434, 0.96129, 0.96127, 0.95639, 0.95638, 0.95176, 0.95175, 0.94446, 0.94452, 0.93972, 0.93974, 0.93575, 0.9359, 0.93537, 0.93552, 0.96655, 0.96616]),
         }
 
         model_variant = "14B" #default to this
@@ -923,12 +1309,20 @@ class WanVideoModelLoader:
             model_variant = "1_3B"
         if dim == 3072:
             log.info(f"5B model detected, no Teacache or MagCache coefficients available, consider using EasyCache for this model")
+        
+        if "high" in model.lower() or "low" in model.lower():
+            if "i2v" in model.lower():
+                model_variant = "i2v_14B_2.2"
+            else:
+                model_variant = "14B_2.2"
+        
         log.info(f"Model variant detected: {model_variant}")
         
         TRANSFORMER_CONFIG= {
             "dim": dim,
             "in_features": in_features,
             "out_features": out_features,
+            "patch_size": patch_size,
             "ffn_dim": ffn_dim,
             "ffn2_dim": ffn2_dim,
             "eps": 1e-06,
@@ -943,6 +1337,7 @@ class WanVideoModelLoader:
             "rope_func": "comfy",
             "main_device": device,
             "offload_device": offload_device,
+            "dtype": base_dtype,
             "teacache_coefficients": teacache_coefficients_map[model_variant],
             "magcache_ratios": magcache_ratios_map[model_variant],
             "vace_layers": vace_layers,
@@ -951,16 +1346,50 @@ class WanVideoModelLoader:
             "add_ref_conv": True if "ref_conv.weight" in sd else False,
             "in_dim_ref_conv": sd["ref_conv.weight"].shape[1] if "ref_conv.weight" in sd else None,
             "add_control_adapter": True if "control_adapter.conv.weight" in sd else False,
+            "use_motion_attn": True if "blocks.0.motion_attn.k.weight" in sd else False,
+            "enable_adain": True if "audio_injector.injector_adain_layers.0.linear.weight" in sd else False,
+            "cond_dim": sd["cond_encoder.weight"].shape[1] if "cond_encoder.weight" in sd else 0,
+            "zero_timestep": model_type == "s2v",
+            "humo_audio": is_humo,
+            "is_wananimate": is_wananimate,
+            "rms_norm_function": rms_norm_function,
+            "lynx_ip_layers": lynx_ip_layers,
+            "lynx_ref_layers": lynx_ref_layers,
+            "is_longcat": dim == 4096,
+
         }
 
         with init_empty_weights():
-            transformer = WanModel(**TRANSFORMER_CONFIG)
-        transformer.eval()
+            transformer = WanModel(**TRANSFORMER_CONFIG).eval()
+
+        if extra_audio_model:
+            log.info("Ovi extra audio model detected, initializing...")
+            TRANSFORMER_CONFIG.update({
+                "patch_size": [1],
+                "in_dim": 20, 
+                "out_dim": 20,
+                })
+
+            with init_empty_weights():
+                transformer.audio_model = WanModel(**TRANSFORMER_CONFIG).eval()
+
+            from .wanvideo.modules.model import WanLayerNorm, WanRMSNorm
+
+            for block in transformer.blocks:
+                block.cross_attn.k_fusion = nn.Linear(block.dim, block.dim)
+                block.cross_attn.v_fusion = nn.Linear(block.dim, block.dim)
+                block.cross_attn.pre_attn_norm_fusion = WanLayerNorm(block.dim, elementwise_affine=True)
+                block.cross_attn.norm_k_fusion = WanRMSNorm(block.dim, eps=1e-6) if block.qk_norm else nn.Identity()
+
+            for block in transformer.audio_model.blocks:
+                block.cross_attn.k_fusion = nn.Linear(block.dim, block.dim)
+                block.cross_attn.v_fusion = nn.Linear(block.dim, block.dim)
+                block.cross_attn.pre_attn_norm_fusion = WanLayerNorm(block.dim, elementwise_affine=True)
+                block.cross_attn.norm_k_fusion = WanRMSNorm(block.dim, eps=1e-6) if block.qk_norm else nn.Identity()
 
         #ReCamMaster
         if "blocks.0.cam_encoder.weight" in sd:
             log.info("ReCamMaster model detected, patching model...")
-            import torch.nn as nn
             for block in transformer.blocks:
                 block.cam_encoder = nn.Linear(12, dim)
                 block.projector = nn.Linear(dim, dim)
@@ -973,36 +1402,77 @@ class WanVideoModelLoader:
         if fantasytalking_model is not None:
             log.info("FantasyTalking model detected, patching model...")
             context_dim = fantasytalking_model["sd"]["proj_model.proj.weight"].shape[0]
-            import torch.nn as nn
             for block in transformer.blocks:
                 block.cross_attn.k_proj = nn.Linear(context_dim, dim, bias=False)
                 block.cross_attn.v_proj = nn.Linear(context_dim, dim, bias=False)
             sd.update(fantasytalking_model["sd"])
+
+        # FantasyPortrait https://github.com/Fantasy-AMAP/fantasy-portrait/
+        if fantasyportrait_model is not None:
+            log.info("FantasyPortrait model detected, patching model...")
+            context_dim = fantasyportrait_model["sd"]["ip_adapter.blocks.0.cross_attn.ip_adapter_single_stream_k_proj.weight"].shape[1]
+
+            with init_empty_weights():
+                for block in transformer.blocks:
+                    block.cross_attn.ip_adapter_single_stream_k_proj = nn.Linear(context_dim, dim, bias=False)
+                    block.cross_attn.ip_adapter_single_stream_v_proj = nn.Linear(context_dim, dim, bias=False)
+            ip_adapter_sd = {}
+            for k, v in fantasyportrait_model["sd"].items():
+                if k.startswith("ip_adapter."):
+                    ip_adapter_sd[k.replace("ip_adapter.", "")] = v
+            sd.update(ip_adapter_sd)
+            del ip_adapter_sd
+
         if multitalk_model is not None:
+            multitalk_model_type = multitalk_model.get("model_type", "MultiTalk")
+            log.info(f"{multitalk_model_type} detected, patching model...")
+
+            multitalk_model_path = multitalk_model["model_path"]
+            if multitalk_model_path.endswith(".gguf") and not gguf:
+                raise ValueError("Multitalk/InfiniteTalk model is a GGUF model, main model also has to be a GGUF model.")
+            if "scaled" in multitalk_model and gguf:
+                raise ValueError("fp8 scaled Multitalk/InfiniteTalk model can't be used with GGUF main model")
+
             # init audio module
             from .multitalk.multitalk import SingleStreamMultiAttention
-            from .wanvideo.modules.model import WanRMSNorm, WanLayerNorm
-            norm_input_visual = True #dunno what this is
+            from .wanvideo.modules.model import WanLayerNorm
                
             for block in transformer.blocks:
-                block.audio_cross_attn = SingleStreamMultiAttention(
-                        dim=dim,
-                        encoder_hidden_states_dim=768,
-                        num_heads=num_heads,
-                        qk_norm=False,
+                with init_empty_weights():
+                    block.norm_x = WanLayerNorm(dim, transformer.eps, elementwise_affine=True)
+                    block.audio_cross_attn = SingleStreamMultiAttention(
+                            dim=dim,
+                            encoder_hidden_states_dim=768,
+                            num_heads=num_heads,
                         qkv_bias=True,
-                        eps=transformer.eps,
-                        norm_layer=WanRMSNorm,
                         class_range=24,
                         class_interval=4,
                         attention_mode=attention_mode,
                     )
-                block.norm_x = WanLayerNorm(dim, transformer.eps, elementwise_affine=True) if norm_input_visual else nn.Identity()
-            log.info("MultiTalk model detected, patching model...")
-            
-            sd.update(multitalk_model["sd"])
+            transformer.multitalk_audio_proj = multitalk_model["proj_model"]
+            transformer.multitalk_model_type = multitalk_model_type
 
-        
+            extra_model_path = multitalk_model["model_path"]
+            extra_sd = {}
+            if multitalk_model_path.endswith(".gguf"):
+                extra_sd_temp, extra_reader = load_gguf(extra_model_path)
+                gguf_reader.append(extra_reader)
+                del extra_reader
+            else:
+                extra_sd_temp = load_torch_file(extra_model_path, device=transformer_load_device, safe_load=True)
+                
+            for k, v in extra_sd_temp.items():
+                extra_sd[k.replace("audio_proj.", "multitalk_audio_proj.")] = v
+                
+            sd.update(extra_sd)
+            del extra_sd
+
+        # FlashVSR
+        if "LQ_proj_in.norm1.gamma" in sd:
+            log.info("FlashVSR model detected, patching model...")
+            from .FlashVSR.LQ_proj_model import Buffer_LQ4x_Proj
+            transformer.LQ_proj_in = Buffer_LQ4x_Proj(in_dim=3, out_dim=1536, layer_num=1)
+
         # Additional cond latents
         if "add_conv_in.weight" in sd:
             def zero_module(module):
@@ -1016,164 +1486,78 @@ class WanVideoModelLoader:
             transformer.add_proj = zero_module(torch.nn.Linear(inner_dim, inner_dim))
             transformer.attn_conv_in = torch.nn.Conv3d(attn_cond_in_dim, inner_dim, kernel_size=transformer.patch_size, stride=transformer.patch_size)
         
+        # Bindweave text_projection
+        if "text_projection.0.weight" in sd:
+            log.info("Bindweave model detected, adding text_projection to the model")
+            text_dim = sd["text_projection.0.weight"].shape[0]
+            transformer.text_projection = nn.Sequential(nn.Linear(sd["text_projection.0.weight"].shape[1], text_dim), nn.GELU(approximate='tanh'), nn.Linear(text_dim, text_dim))
+
         latent_format=Wan22 if dim == 3072 else Wan21
         comfy_model = WanVideoModel(
             WanVideoModelConfig(base_dtype, latent_format=latent_format),
             model_type=comfy.model_base.ModelType.FLOW,
             device=device,
         )
-        
-        if not gguf:
-            if "fp8_e4m3fn" in quantization:
-                dtype = torch.float8_e4m3fn
-            elif "fp8_e5m2" in quantization:
-                dtype = torch.float8_e5m2
-            else:
-                dtype = base_dtype
-            params_to_keep = {"norm", "head", "bias", "time_in", "patch_embedding", "time_", "img_emb", "modulation", "text_embedding", "adapter", "add"}
-            #if lora is not None:
-            #    transformer_load_device = device
-            if not lora_low_mem_load:
-                log.info("Using accelerate to load and assign model weights to device...")
-                param_count = sum(1 for _ in transformer.named_parameters())
-                pbar = ProgressBar(param_count)
-                for name, param in tqdm(transformer.named_parameters(), 
-                        desc=f"Loading transformer parameters to {transformer_load_device}", 
-                        total=param_count,
-                        leave=True):
-                    dtype_to_use = base_dtype if any(keyword in name for keyword in params_to_keep) else dtype
-                    if "scaled" in quantization:
-                        dtype_to_use = sd[name].dtype
-                    if "patch_embedding" in name:
-                        dtype_to_use = torch.float32
-                    set_module_tensor_to_device(transformer, name, device=transformer_load_device, dtype=dtype_to_use, value=sd[name])
-                    pbar.update(1)              
 
         comfy_model.diffusion_model = transformer
         comfy_model.load_device = transformer_load_device
-        
         patcher = comfy.model_patcher.ModelPatcher(comfy_model, device, offload_device)
         patcher.model.is_patched = False
+        
+        scale_weights = {}
+        if "fp8" in quantization:
+            for k, v in sd.items():
+                if k.endswith(".scale_weight"):
+                    scale_weights[k] = v.to(device, base_dtype)
+
+        if quantization in ["fp8_e4m3fn", "fp8_e4m3fn_fast"]:
+            weight_dtype = torch.float8_e4m3fn
+        elif quantization in ["fp8_e5m2", "fp8_e5m2_fast"]:
+            weight_dtype = torch.float8_e5m2
+        else:
+            weight_dtype = base_dtype
+        
+        params_to_keep = {"norm", "bias", "time_in", "patch_embedding", "time_", "img_emb", "modulation", "text_embedding", "adapter", "add", "ref_conv", "audio_proj"}
 
         control_lora = False
 
-        scale_weights = {}
-        if "scaled" in quantization:
-            scale_weights = {}
-            for k, v in sd.items():
-                if k.endswith(".scale_weight"):
-                    scale_weights[k] = v
-        
+        if not merge_loras and control_lora:
+            log.warning("Control-LoRA patching is only supported with merge_loras=True")
+
         if lora is not None:
-            for l in lora:
-                log.info(f"Loading LoRA: {l['name']} with strength: {l['strength']}")
-                lora_path = l["path"]
-                lora_strength = l["strength"]
-                if lora_strength == 0:
-                    log.warning(f"LoRA {lora_path} has strength 0, skipping...")
-                    continue
-                lora_sd = load_torch_file(lora_path, safe_load=True)
-                if "dwpose_embedding.0.weight" in lora_sd: #unianimate
-                    from .unianimate.nodes import update_transformer
-                    log.info("Unianimate LoRA detected, patching model...")
-                    transformer = update_transformer(transformer, lora_sd)
-
-                lora_sd = standardize_lora_key_format(lora_sd)
-                if l["blocks"]:
-                    lora_sd = filter_state_dict_by_blocks(lora_sd, l["blocks"], l.get("layer_filter", []))
-
-                #spacepxl's control LoRA patch
-                # for key in lora_sd.keys():
-                #     print(key)
+            patcher, control_lora, unianimate_sd = add_lora_weights(patcher, lora, base_dtype, merge_loras=merge_loras)
+            if unianimate_sd is not None:
+                log.info("Merging UniAnimate weights to the model...")
+                sd.update(unianimate_sd)
+                del unianimate_sd
+      
+        if not gguf:
+            if lora is not None and merge_loras:
+                if not lora_low_mem_load:
+                    load_weights(transformer, sd, weight_dtype, base_dtype, transformer_load_device)
                 
-                if "diffusion_model.patch_embedding.lora_A.weight" in lora_sd:
-                    log.info("Control-LoRA detected, patching model...")
-                    control_lora = True
-
-                    in_cls = transformer.patch_embedding.__class__ # nn.Conv3d
-                    old_in_dim = transformer.in_dim # 16
-                    new_in_dim = lora_sd["diffusion_model.patch_embedding.lora_A.weight"].shape[1]
-                    assert new_in_dim == 32
+                if control_lora:
+                    patch_control_lora(patcher.model.diffusion_model, device)
+                    patcher.model.is_patched = True   
                     
-                    new_in = in_cls(
-                        new_in_dim,
-                        transformer.patch_embedding.out_channels,
-                        transformer.patch_embedding.kernel_size,
-                        transformer.patch_embedding.stride,
-                        transformer.patch_embedding.padding,
-                    ).to(device=device, dtype=torch.float32)
-                    
-                    new_in.weight.zero_()
-                    new_in.bias.zero_()
-                    
-                    new_in.weight[:, :old_in_dim].copy_(transformer.patch_embedding.weight)
-                    new_in.bias.copy_(transformer.patch_embedding.bias)
-                    
-                    transformer.patch_embedding = new_in
-                    transformer.expanded_patch_embedding = new_in
-                    transformer.register_to_config(in_dim=new_in_dim)
-
-                patcher, _ = load_lora_for_models(patcher, None, lora_sd, lora_strength, 0)
-                
-                del lora_sd
-            
-            if not gguf and merge_loras:
-                log.info("Patching LoRA to the model...")
+                log.info("Merging LoRA to the model...")
                 patcher = apply_lora(
-                    patcher, device, transformer_load_device, 
-                    params_to_keep=params_to_keep, dtype=dtype, base_dtype=base_dtype, state_dict=sd, 
+                    patcher, device, transformer_load_device, params_to_keep=params_to_keep, dtype=weight_dtype, base_dtype=base_dtype, state_dict=sd, 
                     low_mem_load=lora_low_mem_load, control_lora=control_lora, scale_weights=scale_weights)
-        
-        if gguf:
-            #from diffusers.quantizers.gguf.utils import _replace_with_gguf_linear, GGUFParameter
-            from .gguf.gguf import _replace_with_gguf_linear, GGUFParameter
-            log.info("Using GGUF to load and assign model weights to device...")
-            param_count = sum(1 for _ in transformer.named_parameters())
-            
-            out_features = sd["blocks.0.self_attn.k.weight"].shape[1]
-        
-            patcher.model.diffusion_model = _replace_with_gguf_linear(patcher.model.diffusion_model, base_dtype, sd, patches=patcher.patches)
-            pbar = ProgressBar(param_count)
-            for name, param in tqdm(patcher.model.diffusion_model.named_parameters(), 
-                    desc=f"Loading transformer parameters to {transformer_load_device}", 
-                    total=param_count,
-                    leave=True):
-                #print(name, param.dtype, param.device, param.shape)
-                if isinstance(param, GGUFParameter):
-                    dtype_to_use = torch.uint8
-                elif "patch_embedding" in name:
-                    dtype_to_use = torch.float32
-                else:
-                    dtype_to_use = base_dtype
-                set_module_tensor_to_device(patcher.model.diffusion_model, name, device=transformer_load_device, dtype=dtype_to_use, value=sd[name])
-                pbar.update(1)
-            #for name, param in transformer.named_parameters():
-            #    print(name, param.dtype, param.device, param.shape)
-            #patcher.load(device, full_load=True)
-
-        patcher.model.is_patched = True
-
+                if not control_lora:
+                    scale_weights.clear()
+                    patcher.patches.clear()
+                transformer.patched_linear = False
+                sd = None
+            elif "scaled" in quantization or lora is not None:
+                transformer = _replace_linear(transformer, base_dtype, sd, scale_weights=scale_weights, compile_args=compile_args)
+                transformer.patched_linear = True
 
         if "fast" in quantization:
-            if not merge_loras:
-                raise ValueError("FP8 fast quantization requires LoRAs to be merged into the model, please set merge_loras=True in the LoRA input")
+            if lora is not None and not merge_loras:
+                raise NotImplementedError("fp8_fast is not supported with unmerged LoRAs")
             from .fp8_optimization import convert_fp8_linear
-            if quantization == "fp8_e4m3fn_fast_no_ffn":
-                params_to_keep.update({"ffn"})
-            print(params_to_keep)
-            convert_fp8_linear(patcher.model.diffusion_model, base_dtype, params_to_keep=params_to_keep)
-        
-        if "scaled" in quantization and not merge_loras:
-            log.info("Using FP8 scaled linear quantization")
-            convert_linear_with_lora_and_scale(patcher.model.diffusion_model, scale_weights, patches=patcher.patches)
-        elif lora is not None and not merge_loras and not gguf:
-            log.info("LoRAs will be applied at runtime")
-            convert_linear_with_lora_and_scale(patcher.model.diffusion_model, patches=patcher.patches)
-
-        del sd
-
-        if multitalk_model is not None:
-            transformer.audio_proj = multitalk_model["proj_model"]
+            convert_fp8_linear(transformer, base_dtype, params_to_keep, scale_weight_keys=scale_weights)
 
         if vram_management_args is not None:
             if gguf:
@@ -1199,18 +1583,18 @@ class WanVideoModelLoader:
                     WanRMSNorm: AutoWrappedModule,
                 },
                 module_config = dict(
-                    offload_dtype=dtype,
+                    offload_dtype=weight_dtype,
                     offload_device=offload_device,
-                    onload_dtype=dtype,
+                    onload_dtype=weight_dtype,
                     onload_device=device,
                     computation_dtype=base_dtype,
                     computation_device=device,
                 ),
                 max_num_param=params_to_keep,
                 overflow_module_config = dict(
-                    offload_dtype=dtype,
+                    offload_dtype=weight_dtype,
                     offload_device=offload_device,
-                    onload_dtype=dtype,
+                    onload_dtype=weight_dtype,
                     onload_device=offload_device,
                     computation_dtype=base_dtype,
                     computation_device=device,
@@ -1218,31 +1602,34 @@ class WanVideoModelLoader:
                 compile_args = compile_args,
             )
 
-        if load_device == "offload_device" and patcher.model.diffusion_model.device != offload_device:
+        if merge_loras and lora is not None:
             log.info(f"Moving diffusion model from {patcher.model.diffusion_model.device} to {offload_device}")
             patcher.model.diffusion_model.to(offload_device)
             gc.collect()
             mm.soft_empty_cache()
 
-        patcher.model["dtype"] = base_dtype
+        patcher.model["base_dtype"] = base_dtype
+        patcher.model["weight_dtype"] = weight_dtype
         patcher.model["base_path"] = model_path
         patcher.model["model_name"] = model
-        patcher.model["manual_offloading"] = manual_offloading
         patcher.model["quantization"] = quantization
         patcher.model["auto_cpu_offload"] = True if vram_management_args is not None else False
         patcher.model["control_lora"] = control_lora
         patcher.model["compile_args"] = compile_args
-        patcher.model["gguf"] = gguf
+        patcher.model["gguf_reader"] = gguf_reader
+        patcher.model["fp8_matmul"] = "fast" in quantization
+        patcher.model["scale_weights"] = scale_weights
+        patcher.model["sd"] = sd
+        patcher.model["lora"] = lora
 
         if 'transformer_options' not in patcher.model_options:
             patcher.model_options['transformer_options'] = {}
         patcher.model_options["transformer_options"]["block_swap_args"] = block_swap_args
-        patcher.model_options["transformer_options"]["linear_with_lora"] = True if not merge_loras else False
+        patcher.model_options["transformer_options"]["merge_loras"] = merge_loras
 
         for model in mm.current_loaded_models:
             if model._model() == patcher:
-                mm.current_loaded_models.remove(model)            
-
+                mm.current_loaded_models.remove(model)
         return (patcher,)
     
 # class WanVideoSaveModel:
@@ -1290,6 +1677,7 @@ class WanVideoVAELoader:
                 "precision": (["fp16", "fp32", "bf16"],
                     {"default": "bf16"}
                 ),
+                "compile_args": ("WANCOMPILEARGS", ),
             }
         }
 
@@ -1299,28 +1687,33 @@ class WanVideoVAELoader:
     CATEGORY = "WanVideoWrapper"
     DESCRIPTION = "Loads Wan VAE model from 'ComfyUI/models/vae'"
 
-    def loadmodel(self, model_name, precision):
-        from .wanvideo.wan_video_vae import WanVideoVAE, WanVideoVAE38
-
+    def loadmodel(self, model_name, precision, compile_args=None):
         dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[precision]
-        #with open(os.path.join(script_directory, 'configs', 'hy_vae_config.json')) as f:
-        #    vae_config = json.load(f)
-        model_path = folder_paths.get_full_path("vae", model_name)
+        model_path = folder_paths.get_full_path_or_raise("vae", model_name)
         vae_sd = load_torch_file(model_path, safe_load=True)
 
         has_model_prefix = any(k.startswith("model.") for k in vae_sd.keys())
         if not has_model_prefix:
             vae_sd = {f"model.{k}": v for k, v in vae_sd.items()}
 
+        dim = vae_sd["model.decoder.conv1.bias"].shape[0]
+        if dim == 96:
+            log.info("Detected lightVAE model with 75% pruning")
+            pruning_rate = 0.75
+        else:
+            pruning_rate = 0.0
+
         if vae_sd["model.conv2.weight"].shape[0] == 16:
-            vae = WanVideoVAE(dtype=dtype)
+            vae = WanVideoVAE(dtype=dtype, pruning_rate=pruning_rate)
         elif vae_sd["model.conv2.weight"].shape[0] == 48:
-            vae = WanVideoVAE38(dtype=dtype)
+            vae = WanVideoVAE38(dtype=dtype, pruning_rate=pruning_rate)
 
         vae.load_state_dict(vae_sd)
+        del vae_sd
         vae.eval()
-        vae.to(device = offload_device, dtype = dtype)
-            
+        vae.to(device=offload_device, dtype=dtype)
+        if compile_args is not None:
+            vae.model.decoder = torch.compile(vae.model.decoder, fullgraph=compile_args["fullgraph"], dynamic=compile_args["dynamic"], backend=compile_args["backend"], mode=compile_args["mode"])
 
         return (vae,)
 
@@ -1341,18 +1734,18 @@ class WanVideoTinyVAELoader:
     RETURN_NAMES = ("vae", )
     FUNCTION = "loadmodel"
     CATEGORY = "WanVideoWrapper"
-    DESCRIPTION = "Loads Wan VAE model from 'ComfyUI/models/vae'"
+    DESCRIPTION = "Loads Wan VAE model from 'ComfyUI/models/vae_approx'"
 
     def loadmodel(self, model_name, precision, parallel=False):
         from .taehv import TAEHV
 
         dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[precision]
-        model_path = folder_paths.get_full_path("vae_approx", model_name)
+        model_path = folder_paths.get_full_path_or_raise("vae_approx", model_name)
         vae_sd = load_torch_file(model_path, safe_load=True)
         
-        vae = TAEHV(vae_sd, parallel=parallel)
-       
-        vae.to(device = offload_device, dtype = dtype)
+        vae = TAEHV(vae_sd, parallel=parallel, dtype=dtype)
+
+        vae.to(device=offload_device, dtype=dtype)
 
         return (vae,)
 
@@ -1385,8 +1778,15 @@ class LoadWanVideoT5TextEncoder:
 
         dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[precision]
 
-        model_path = folder_paths.get_full_path("text_encoders", model_name)
+        model_path = folder_paths.get_full_path_or_raise("text_encoders", model_name)
         sd = load_torch_file(model_path, safe_load=True)
+
+        if quantization == "disabled":
+            for k, v in sd.items():
+                if isinstance(v, torch.Tensor):
+                    if v.dtype == torch.float8_e4m3fn:
+                        quantization = "fp8_e4m3fn"
+                        break
         
         if "token_embedding.weight" not in sd and "shared.weight" not in sd:
             raise ValueError("Invalid T5 text encoder model, this node expects the 'umt5-xxl' model")
@@ -1488,10 +1888,10 @@ class LoadWanVideoClipTextEncoder:
 
         dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[precision]
 
-        model_path = folder_paths.get_full_path("clip_vision", model_name)
+        model_path = folder_paths.get_full_path_or_raise("clip_vision", model_name)
         # We also support legacy setups where the model is in the text_encoders folder
         if model_path is None:
-            model_path = folder_paths.get_full_path("text_encoders", model_name)
+            model_path = folder_paths.get_full_path_or_raise("text_encoders", model_name)
         sd = load_torch_file(model_path, safe_load=True)
         if "log_scale" not in sd:
             raise ValueError("Invalid CLIP model, this node expectes the 'open-clip-xlm-roberta-large-vit-huge-14' model")
@@ -1506,10 +1906,12 @@ NODE_CLASS_MAPPINGS = {
     "WanVideoModelLoader": WanVideoModelLoader,
     "WanVideoVAELoader": WanVideoVAELoader,
     "WanVideoLoraSelect": WanVideoLoraSelect,
+    "WanVideoLoraSelectByName": WanVideoLoraSelectByName,
     "WanVideoSetLoRAs": WanVideoSetLoRAs,
     "WanVideoLoraBlockEdit": WanVideoLoraBlockEdit,
     "WanVideoTinyVAELoader": WanVideoTinyVAELoader,
     "WanVideoVACEModelSelect": WanVideoVACEModelSelect,
+    "WanVideoExtraModelSelect": WanVideoExtraModelSelect,
     "WanVideoLoraSelectMulti": WanVideoLoraSelectMulti,
     "WanVideoBlockSwap": WanVideoBlockSwap,
     "WanVideoVRAMManagement": WanVideoVRAMManagement,
@@ -1522,10 +1924,12 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "WanVideoModelLoader": "WanVideo Model Loader",
     "WanVideoVAELoader": "WanVideo VAE Loader",
     "WanVideoLoraSelect": "WanVideo Lora Select",
+    "WanVideoLoraSelectByName": "WanVideo Lora Select By Name",
     "WanVideoSetLoRAs": "WanVideo Set LoRAs",
     "WanVideoLoraBlockEdit": "WanVideo Lora Block Edit",
     "WanVideoTinyVAELoader": "WanVideo Tiny VAE Loader",
     "WanVideoVACEModelSelect": "WanVideo VACE Module Select",
+    "WanVideoExtraModelSelect": "WanVideo Extra Model Select",
     "WanVideoLoraSelectMulti": "WanVideo Lora Select Multi",
     "WanVideoBlockSwap": "WanVideo Block Swap",
     "WanVideoVRAMManagement": "WanVideo VRAM Management",

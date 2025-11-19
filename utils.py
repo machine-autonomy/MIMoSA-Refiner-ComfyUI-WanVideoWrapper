@@ -1,13 +1,17 @@
 import importlib.metadata
 import torch
 import logging
+import math
 from tqdm import tqdm
+from pathlib import Path
+import os
 import types, collections
 from comfy.utils import ProgressBar, copy_to_param, set_attr_param
 from comfy.model_patcher import get_key_weight, string_to_seed
 from comfy.lora import calculate_weight
 from comfy.model_management import cast_to_device
 from comfy.float import stochastic_rounding
+import folder_paths
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 log = logging.getLogger(__name__)
 
@@ -89,7 +93,7 @@ def set_module_tensor_to_device(module, tensor_name, device, value=None, dtype=N
             module._buffers[tensor_name] = new_value
         elif value is not None or not check_device_same(torch.device(device), module._parameters[tensor_name].device):
             param_cls = type(module._parameters[tensor_name])
-            new_value = param_cls(new_value, requires_grad=old_value.requires_grad).to(device)
+            new_value = param_cls(new_value, requires_grad=False).to(device)
             module._parameters[tensor_name] = new_value
 
     #if device != "cpu":
@@ -128,7 +132,7 @@ def get_tensor_memory(tensor):
 def patch_weight_to_device(self, key, device_to=None, inplace_update=False, backup_keys=False, scale_weight=None):
     if key not in self.patches:
         return
-    
+
     weight, set_func, convert_func = get_key_weight(self.model, key)
     inplace_update = self.weight_inplace_update or inplace_update
 
@@ -146,7 +150,7 @@ def patch_weight_to_device(self, key, device_to=None, inplace_update=False, back
         temp_weight = temp_weight * scale_weight.to(temp_weight.device, temp_weight.dtype)
 
     out_weight = calculate_weight(self.patches[key], temp_weight, key)
-    
+
     if set_func is None:
         out_weight = stochastic_rounding(out_weight, weight.dtype, seed=string_to_seed(key))
         if inplace_update:
@@ -156,7 +160,8 @@ def patch_weight_to_device(self, key, device_to=None, inplace_update=False, back
     else:
         set_func(out_weight, inplace_update=inplace_update, seed=string_to_seed(key))
 
-def apply_lora(model, device_to, transformer_load_device, params_to_keep=None, dtype=None, base_dtype=None, state_dict=None, low_mem_load=False, control_lora=False, scale_weights={}):
+def apply_lora(model, device_to, transformer_load_device, params_to_keep=None, dtype=None, 
+               base_dtype=None, state_dict=None, low_mem_load=False, control_lora=False, scale_weights={}):
         model.patch_weight_to_device = types.MethodType(patch_weight_to_device, model)
         to_load = []
         for n, m in model.model.named_modules():
@@ -172,6 +177,7 @@ def apply_lora(model, device_to, transformer_load_device, params_to_keep=None, d
                 to_load.append((n, m, params))
 
         to_load.sort(reverse=True)
+        cnt = 0
         pbar = ProgressBar(len(to_load))
         for x in tqdm(to_load, desc="Loading model and applying LoRA weights:", leave=True):
             name = x[0]
@@ -206,8 +212,23 @@ def apply_lora(model, device_to, transformer_load_device, params_to_keep=None, d
                     except:
                         continue
             m.comfy_patched_weights = True
-            pbar.update(1)
-      
+            cnt += 1
+            if cnt % 100 == 0:
+                pbar.update(100)
+
+
+        # After LoRA patching, scale weights that have scale_weight but are NOT LoRA patched
+        if len(scale_weights) > 0 and not getattr(model, "scale_weights_applied", False):
+            for name, param in model.model.diffusion_model.named_parameters():
+                scale_key = name.replace("weight", "scale_weight").replace("diffusion_model.", "") if "weight" in name else None
+                full_param_name = f"diffusion_model.{name}"
+                if scale_key and scale_key in scale_weights and full_param_name not in model.patches:
+                    scale = scale_weights[scale_key]
+                    param_fp32 = param.to(torch.float32)
+                    param_fp32.mul_(scale.to(param.device, torch.float32))
+                    param.copy_(param_fp32.to(param.dtype))
+            model.scale_weights_applied = True
+
         model.current_weight_patches_uuid = model.patches_uuid
         if low_mem_load:
             for name, param in model.model.diffusion_model.named_parameters():
@@ -229,11 +250,11 @@ def split_tiles(embeds, num_split):
     for x in embeds:
         x = x.unsqueeze(0)
         h, w = H // num_split, W // num_split
-        x_split = torch.cat([x[:, i*h:(i+1)*h, j*w:(j+1)*w, :] for i in range(num_split) for j in range(num_split)], dim=0)    
+        x_split = torch.cat([x[:, i*h:(i+1)*h, j*w:(j+1)*w, :] for i in range(num_split) for j in range(num_split)], dim=0)
         out.append(x_split)
-    
+
     x_split = torch.stack(out, dim=0)
-    
+
     return x_split
 
 def merge_hiddenstates(x, tiles):
@@ -253,19 +274,19 @@ def merge_hiddenstates(x, tiles):
         patch_embeds = embeds[:, 1:, :]  # Shape: [num_tiles, tile_size^2, embeds[-1]]
         reshaped = patch_embeds.reshape(grid_size, grid_size, tile_size, tile_size, embeds.shape[-1])
 
-        merged = torch.cat([torch.cat([reshaped[i, j] for j in range(grid_size)], dim=1) 
+        merged = torch.cat([torch.cat([reshaped[i, j] for j in range(grid_size)], dim=1)
                             for i in range(grid_size)], dim=0)
-        
+
         merged = merged.unsqueeze(0)  # Shape: [1, grid_size*tile_size, grid_size*tile_size, embeds[-1]]
-        
+
         # Pool to original size
         pooled = torch.nn.functional.adaptive_avg_pool2d(merged.permute(0, 3, 1, 2), (tile_size, tile_size)).permute(0, 2, 3, 1)
         flattened = pooled.reshape(1, tile_size*tile_size, embeds.shape[-1])
-        
+
         # Add back the class token
         with_class = torch.cat([avg_class_token, flattened], dim=1)  # Shape: original shape
         out.append(with_class)
-    
+
     out = torch.cat(out, dim=0)
 
     return out
@@ -366,7 +387,7 @@ def is_image_black(image, threshold=1e-3):
     return torch.all(image < threshold).item()
 
 def add_noise_to_reference_video(image, ratio=None):
-    sigma = torch.ones((image.shape[0],)).to(image.device, image.dtype) * ratio 
+    sigma = torch.ones((image.shape[0],)).to(image.device, image.dtype) * ratio
     image_noise = torch.randn_like(image) * sigma[:, None, None, None]
     image_noise = torch.where(image==-1, torch.zeros_like(image), image_noise)
     image = image + image_noise
@@ -382,7 +403,7 @@ def optimized_scale(positive_flat, negative_flat):
 
     # st_star = v_cond^T * v_uncond / ||v_uncond||^2
     st_star = dot_product / squared_norm
-    
+
     return st_star
 
 def find_closest_valid_dim(fixed_dim, var_dim, block_size):
@@ -450,7 +471,7 @@ def setup_radial_attention(transformer, transformer_options, latent, seq_len, la
             block.dense_attention_mode = dense_attention_mode
             block.dense_timesteps = dense_timesteps
             block.self_attn.decay_factor = decay_factor
-                    
+
     log.info(f"Radial attention mode enabled.")
     log.info(f"dense_attention_mode: {dense_attention_mode}, dense_timesteps: {dense_timesteps}, decay_factor: {decay_factor}")
     log.info(f"dense_blocks: {[i for i, block in enumerate(transformer.blocks) if getattr(block, 'dense_block', False)]})")
@@ -481,12 +502,19 @@ def dict_to_device(tensor_dict, device, dtype=None):
 def compile_model(transformer, compile_args=None):
     if compile_args is None:
         return transformer
-    torch._dynamo.config.cache_size_limit = compile_args["dynamo_cache_size_limit"]
-    try:
-        if hasattr(torch, '_dynamo') and hasattr(torch._dynamo, 'config'):
+    if hasattr(torch, '_dynamo') and hasattr(torch._dynamo, 'config'):
+        torch._dynamo.config.cache_size_limit = compile_args["dynamo_cache_size_limit"]
+        torch._dynamo.config.force_parameter_static_shapes = compile_args["force_parameter_static_shapes"]
+        try:
+            if hasattr(torch._dynamo.config, 'allow_unspec_int_on_nn_module'):
+                torch._dynamo.config.allow_unspec_int_on_nn_module = True
+        except Exception as e:
+            log.warning(f"Could not set allow_unspec_int_on_nn_module: {e}")
+        try:
             torch._dynamo.config.recompile_limit = compile_args["dynamo_recompile_limit"]
-    except Exception as e:
-        log.warning(f"Could not set recompile_limit: {e}")
+        except Exception as e:
+            log.warning(f"Could not set recompile_limit: {e}")
+
     if compile_args["compile_transformer_blocks_only"]:
         for i, block in enumerate(transformer.blocks):
             if hasattr(block, "_orig_mod"):
@@ -501,6 +529,7 @@ def compile_model(transformer, compile_args=None):
         transformer = torch.compile(transformer, fullgraph=compile_args["fullgraph"], dynamic=compile_args["dynamic"], backend=compile_args["backend"], mode=compile_args["mode"])
     return transformer
 
+#https://5410tiffany.github.io/tcfg.github.io/
 def tangential_projection(pred_cond: torch.Tensor, pred_uncond: torch.Tensor) -> torch.Tensor:
     cond_dtype = pred_cond.dtype
     preds = torch.stack([pred_cond, pred_uncond], dim=1).float()
@@ -511,3 +540,72 @@ def tangential_projection(pred_cond: torch.Tensor, pred_uncond: torch.Tensor) ->
     Vh_modified[:, 1] = 0
     recon = U @ torch.diag_embed(S) @ Vh_modified
     return recon[:, 1].view(pred_uncond.shape).to(cond_dtype)
+
+#https://arxiv.org/abs/2508.03442
+def get_raag_guidance(noise_pred_cond, noise_pred_uncond, w_max, alpha=1.0, eps=1e-8):
+    delta = noise_pred_cond - noise_pred_uncond
+    norm_delta = torch.norm(delta.flatten(1), dim=1, keepdim=True)
+    norm_uncond = torch.norm(noise_pred_uncond.flatten(1), dim=1, keepdim=True)
+    ratio = norm_delta / (norm_uncond + eps)
+    ratio_mean = ratio.mean().item()
+    adaptive_w = 1.0 + (w_max - 1.0) * math.exp(-alpha * ratio_mean)
+    return adaptive_w
+
+def tensor_pingpong_pad(video, target_len):
+    """
+    Pads a video tensor along the frame dimension (dim=2) in a ping-pong fashion.
+    video: torch.Tensor of shape [B, C, F, H, W]
+    target_len: desired number of frames
+    Returns: padded tensor of shape [B, C, target_len, H, W]
+    """
+    in_dims = len(video.shape)
+    if in_dims == 4:
+        video = video.unsqueeze(0)
+    B, C, F, H, W = video.shape
+    idx = 0
+    flip = False
+    indices = []
+    while len(indices) < target_len:
+        indices.append(idx)
+        if flip:
+            idx -= 1
+        else:
+            idx += 1
+        if idx == 0 or idx == F - 1:
+            flip = not flip
+    indices = indices[:target_len]
+    padded_video = video[:, :, indices, :, :]
+    if in_dims == 4:
+        padded_video = padded_video.squeeze(0)
+    return padded_video
+
+
+def check_duplicate_nodes():
+    """Check ComfyUI custom_nodes directory for duplicate installations"""
+    custom_nodes_dir = Path(folder_paths.folder_names_and_paths["custom_nodes"][0][0])
+    current_path = Path(__file__).parent
+    
+    wanvideo_dirs = []
+    
+    # Check all directories in custom_nodes
+    for path in custom_nodes_dir.iterdir():
+        if (path.is_dir() and 
+            path != current_path and
+            'wanvideo' in path.name.lower() and
+            'wrapper' in path.name.lower()):
+            wanvideo_dirs.append(str(path))
+    
+    return wanvideo_dirs
+
+#https://github.com/temporalscorerescaling/TSR/
+def temporal_score_rescaling(model_output, sample, timestep, k=1.0, tsr_sigma=0.1):
+    t = (timestep / 1000)
+    if t == 0.0:
+        ratio = k
+    else:
+        snr_t = (1 - t)**2 / t**2
+        ratio = (snr_t * tsr_sigma**2 + 1) / (snr_t * tsr_sigma**2 / k + 1)
+
+    if not t == 1.0:
+        model_output = (ratio * ((1-t) * model_output + sample) - sample) / (1 - t)
+    return model_output
